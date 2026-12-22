@@ -1,0 +1,9 @@
+run: false
+version: '1.0-alpha.0'
+description: |
+  **New**
+  - Create an isolated copy of a server from its files or from a backup, on any node
+  - Choose which files to copy, and keep a world's seed without its chunks
+  - Disk space, port, and running server checks before anything is copied
+  - Review of copied configs for webhooks, bot tokens, databases, proxies, and ports before the copy can start
+  - Expiry, notes, power controls, and a history of previous experiments

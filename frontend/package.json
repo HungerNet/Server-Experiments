@@ -1,0 +1,7 @@
+{
+  "name": "dev_hungernet_serverexperiments",
+  "private": true,
+  "dependencies": {
+    "shared": "workspace:*"
+  }
+}

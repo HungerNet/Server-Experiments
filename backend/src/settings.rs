@@ -67,7 +67,9 @@ impl SettingsDeserializeExt for ExperimentSettingsDeserializer {
             .and_then(|raw| {
                 serde_json::from_str::<ExperimentSettings>(raw)
                     .inspect_err(|error| {
-                        tracing::error!("stored Server Experiments settings are unreadable: {error}")
+                        tracing::error!(
+                            "stored Server Experiments settings are unreadable: {error}"
+                        )
                     })
                     .ok()
             })

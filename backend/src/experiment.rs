@@ -1,5 +1,6 @@
 use crate::review::{Finding, PortMapping};
 use chrono::{NaiveDateTime, Utc};
+use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shared::{
@@ -114,10 +115,12 @@ impl Experiment {
         database: &Database,
         server_uuid: uuid::Uuid,
     ) -> Result<bool, sqlx::Error> {
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM server_experiments WHERE server_uuid = $1)")
-            .bind(server_uuid)
-            .fetch_one(database.write())
-            .await
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM server_experiments WHERE server_uuid = $1)",
+        )
+        .bind(server_uuid)
+        .fetch_one(database.write())
+        .await
     }
 
     pub async fn list(
@@ -175,10 +178,12 @@ impl Experiment {
             .execute(&mut *transaction)
             .await?;
 
-        let active: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM server_experiments WHERE status <> 'deleted'")
-                .fetch_one(&mut *transaction)
-                .await?;
+        let active: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM server_experiments
+            WHERE server_uuid IS NOT NULL OR status = 'creating'",
+        )
+        .fetch_one(&mut *transaction)
+        .await?;
         if active >= i64::from(max_experiments) {
             return Ok(None);
         }
@@ -215,26 +220,28 @@ impl Experiment {
         server_uuid: uuid::Uuid,
         port_map: &[PortMapping],
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE server_experiments SET server_uuid = $2, port_map = $3 WHERE uuid = $1")
-            .bind(self.uuid)
-            .bind(server_uuid)
-            .bind(Json(port_map))
-            .execute(database.write())
-            .await?;
+        sqlx::query(
+            "UPDATE server_experiments SET server_uuid = $2, port_map = $3 WHERE uuid = $1",
+        )
+        .bind(self.uuid)
+        .bind(server_uuid)
+        .bind(Json(port_map))
+        .execute(database.write())
+        .await?;
 
         Ok(())
     }
 
-    /// Records that the creation job is alive. Returns false once the job has to stop, because it
-    /// was cancelled or another instance already gave up on it.
+    /// Records that the creation job is alive. Returns whether it was cancelled, or nothing when
+    /// the experiment is no longer being created and the job lost its claim on it.
     pub async fn beat(
         &self,
         database: &Database,
         stage: &str,
         progress: Option<(i64, i64)>,
-    ) -> Result<bool, sqlx::Error> {
+    ) -> Result<Option<bool>, sqlx::Error> {
         let (bytes, total) = progress.unwrap_or_default();
-        let cancelled: Option<bool> = sqlx::query_scalar(
+        sqlx::query_scalar(
             "UPDATE server_experiments
             SET stage = $2, progress_bytes = $3, progress_total = $4, heartbeat = $5
             WHERE uuid = $1 AND status = 'creating'
@@ -246,9 +253,7 @@ impl Experiment {
         .bind(total)
         .bind(now())
         .fetch_optional(database.write())
-        .await?;
-
-        Ok(cancelled == Some(false))
+        .await
     }
 
     pub async fn finish_creation(
@@ -260,7 +265,8 @@ impl Experiment {
         let updated = sqlx::query(
             "UPDATE server_experiments
             SET status = 'review', stage = NULL, findings = $2, warnings = $3
-            WHERE uuid = $1 AND status = 'creating' AND NOT cancel_requested",
+            WHERE uuid = $1 AND status = 'creating' AND NOT cancel_requested
+                AND server_uuid IS NOT NULL",
         )
         .bind(self.uuid)
         .bind(Json(findings))
@@ -275,7 +281,7 @@ impl Experiment {
     pub async fn fail(&self, database: &Database, error: &str) -> Result<(), sqlx::Error> {
         sqlx::query(
             "UPDATE server_experiments SET status = 'failed', stage = NULL, error = $2
-            WHERE uuid = $1 AND status = 'creating'",
+            WHERE uuid = $1 AND status IN ('creating', 'deleting')",
         )
         .bind(self.uuid)
         .bind(error)
@@ -299,6 +305,8 @@ impl Experiment {
         let updated = sqlx::query(
             "UPDATE server_experiments
             SET status = $3,
+                stage = NULL,
+                heartbeat = $4,
                 approved = CASE WHEN $3 = 'ready' THEN $4 ELSE approved END,
                 ended = CASE WHEN $3 = 'deleted' THEN $4 ELSE ended END
             WHERE uuid = $1 AND status = ANY($2)",
@@ -354,20 +362,33 @@ impl Experiment {
             .map(|(uuid, short, node, suspended)| (uuid, (short, node, suspended)))
             .collect();
 
-        let nodes: HashSet<uuid::Uuid> = experiments
-            .iter()
-            .filter_map(|experiment| servers.get(&experiment.server_uuid?))
-            .map(|(_, node, _)| *node)
-            .collect();
-        let states = futures_util::future::join_all(
-            nodes
-                .into_iter()
-                .map(|node| crate::node::server_states(state, node)),
-        )
-        .await
-        .into_iter()
-        .flatten()
-        .collect::<HashMap<_, _>>();
+        let located = experiments.iter().filter_map(|experiment| {
+            let uuid = experiment.server_uuid?;
+            Some((uuid, servers.get(&uuid)?.1))
+        });
+        let states: HashMap<_, _> = if detailed {
+            join_all(located.map(|(uuid, node)| async move {
+                Some((
+                    uuid,
+                    crate::node::live_server_state(state, node, uuid).await?,
+                ))
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+        } else {
+            let nodes: HashSet<uuid::Uuid> = located.map(|(_, node)| node).collect();
+            join_all(
+                nodes
+                    .into_iter()
+                    .map(|node| crate::node::server_states(state, node)),
+            )
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+        };
 
         Ok(experiments
             .into_iter()

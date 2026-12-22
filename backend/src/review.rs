@@ -65,7 +65,8 @@ pub struct Match {
 }
 
 static WEBHOOK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"https?://(?:\w+\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w-]+").unwrap()
+    Regex::new(r"https?://(?:\w+\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/[\w-]+")
+        .unwrap()
 });
 static BOT_TOKEN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\w-]{23,30}\.[\w-]{6}\.[\w-]{27,45}").unwrap());
@@ -251,7 +252,13 @@ fn classify(path: &str, key: &str, value: &str, ports: &[PortMapping]) -> Option
     None
 }
 
-fn finding_id(location: FindingLocation, target: &str, line: usize, key: &str, kind: FindingKind) -> String {
+fn finding_id(
+    location: FindingLocation,
+    target: &str,
+    line: usize,
+    key: &str,
+    kind: FindingKind,
+) -> String {
     let digest = Sha256::digest(format!("{location:?}\0{target}\0{line}\0{key}\0{kind:?}"));
 
     hex::encode(&digest[..12])
@@ -260,7 +267,10 @@ fn finding_id(location: FindingLocation, target: &str, line: usize, key: &str, k
 fn is_comment(line: &str) -> bool {
     let line = line.trim_start();
 
-    line.starts_with('#') || line.starts_with("//") || line.starts_with(';') || line.starts_with('!')
+    line.starts_with('#')
+        || line.starts_with("//")
+        || line.starts_with(';')
+        || line.starts_with('!')
 }
 
 pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
@@ -358,7 +368,12 @@ pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
         if let Some(raw) = key_line.as_ref().and_then(|captures| captures.get(4)) {
             let range = value_range(path, line, raw.range());
             if let Some(classified) = classify(path, key, &line[range.clone()], ports) {
-                add(start + range.start..start + range.end, number, key, classified);
+                add(
+                    start + range.start..start + range.end,
+                    number,
+                    key,
+                    classified,
+                );
             }
         }
 
@@ -474,11 +489,14 @@ pub fn merge_findings(previous: &[Finding], scanned: Vec<Finding>) -> Vec<Findin
         .collect();
 
     merged.extend(scanned.into_iter().map(|mut finding| {
-        if previous
-            .iter()
-            .any(|old| old.id == finding.id && old.state == FindingState::Kept)
-        {
-            finding.state = FindingState::Kept;
+        let Some(old) = previous.iter().find(|old| old.id == finding.id) else {
+            return finding;
+        };
+        match old.state {
+            FindingState::Kept => finding.state = FindingState::Kept,
+            // Two ports can trade places, which makes the new one look like an original again.
+            FindingState::Fixed if old.suggestion == finding.preview => return old.clone(),
+            _ => {}
         }
         finding
     }));
@@ -560,7 +578,11 @@ mod tests {
     fn discord_credentials_are_found_anywhere() {
         // Assembled here so that no scanner mistakes the fixture for a real credential.
         let token = format!("{}.{}.{}", "M".repeat(24), "abc123", "x".repeat(38));
-        let webhook = format!("https://discord.com/api/{}/123456/{}", "webhooks", "a".repeat(20));
+        let webhook = format!(
+            "https://discord.com/api/{}/123456/{}",
+            "webhooks",
+            "a".repeat(20)
+        );
         let text = format!("{{\"bot\": \"{token}\", \"hooks\": [\"{webhook}\", \"{webhook}\"]}}");
         let (fixed, kinds) = fix_all("config/discord.json", &text);
 
@@ -585,7 +607,10 @@ mod tests {
         let matches = scan_file("a.json", text, &PORTS);
         assert_eq!(matches.len(), 2);
         let (fixed, _) = apply_fixes(text, &matches, &[matches[1].finding.id.clone()]);
-        assert_eq!(fixed, "[{\"password\": \"abcdefgh\"}, {\"password\": \"\"}]");
+        assert_eq!(
+            fixed,
+            "[{\"password\": \"abcdefgh\"}, {\"password\": \"\"}]"
+        );
     }
 
     #[test]
@@ -612,7 +637,10 @@ mod tests {
             "config/voicechat/voicechat-server.properties",
             "port=24454\nmax_voice_distance=24454\nbind_address=\n",
         );
-        assert_eq!(fixed, "port=25601\nmax_voice_distance=24454\nbind_address=\n");
+        assert_eq!(
+            fixed,
+            "port=25601\nmax_voice_distance=24454\nbind_address=\n"
+        );
 
         let (fixed, _) = fix_all("bluemap.conf", "webserverPort: 25565\n");
         assert_eq!(fixed, "webserverPort: 25600\n");
@@ -624,11 +652,16 @@ mod tests {
         assert_eq!((fixed.as_str(), kinds.len()), ("", 1));
 
         assert_eq!(
-            scan_variable("DB_PASSWORD", "hunter2", &PORTS).unwrap().finding.kind,
+            scan_variable("DB_PASSWORD", "hunter2", &PORTS)
+                .unwrap()
+                .finding
+                .kind,
             FindingKind::Secret
         );
         assert_eq!(
-            scan_variable("QUERY_PORT", "25565", &PORTS).unwrap().replacement,
+            scan_variable("QUERY_PORT", "25565", &PORTS)
+                .unwrap()
+                .replacement,
             "25600"
         );
         assert!(scan_variable("MINECRAFT_VERSION", "1.21.1", &PORTS).is_none());
@@ -653,5 +686,41 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].state, FindingState::Fixed);
         assert_eq!(merged[1].state, FindingState::Kept);
+    }
+
+    #[test]
+    fn swapped_ports_stay_fixed() {
+        let swapped = [
+            PortMapping {
+                from: 1000,
+                to: 2000,
+            },
+            PortMapping {
+                from: 2000,
+                to: 1000,
+            },
+        ];
+        let text = "port=1000\nweb-port=2000\n";
+        let matches = scan_file("a.properties", text, &swapped);
+        let ids: Vec<String> = matches.iter().map(|m| m.finding.id.clone()).collect();
+        let (fixed, _) = apply_fixes(text, &matches, &ids);
+        assert_eq!(fixed, "port=2000\nweb-port=1000\n");
+
+        let previous: Vec<Finding> = matches
+            .into_iter()
+            .map(|m| Finding {
+                state: FindingState::Fixed,
+                ..m.finding
+            })
+            .collect();
+        let scanned = scan_file("a.properties", &fixed, &swapped)
+            .into_iter()
+            .map(|m| m.finding)
+            .collect();
+        assert!(
+            merge_findings(&previous, scanned)
+                .iter()
+                .all(|finding| finding.state == FindingState::Fixed)
+        );
     }
 }
