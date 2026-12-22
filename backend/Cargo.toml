@@ -1,0 +1,27 @@
+[package]
+name = "dev_hungernet_serverexperiments"
+version = "0.1.0"
+edition = "2024"
+description = "Creates isolated experimental copies of game servers for testing mods, configs, and worlds."
+authors = ["HungerNet"]
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+compact_str = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+indexmap = { workspace = true }
+regex = { workspace = true }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+shared = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+wings-api = { workspace = true }
