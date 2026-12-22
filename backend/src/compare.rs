@@ -33,15 +33,15 @@ pub struct FileRecord {
 
 /// Texts can hold secrets, so they are only stored encrypted.
 #[derive(Default, Deserialize, Serialize)]
-struct Contents {
-    texts: BTreeMap<String, String>,
+pub struct Contents {
+    pub texts: BTreeMap<String, String>,
     settings: BTreeMap<String, String>,
 }
 
-struct Baseline {
-    files: Files,
-    contents: Contents,
-    is_complete: bool,
+pub struct Baseline {
+    pub files: Files,
+    pub contents: Contents,
+    pub is_complete: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -127,7 +127,7 @@ fn is_text(path: &str, size: u64) -> bool {
     !is_archive(path) && size <= node::MAX_TEXT_BYTES
 }
 
-fn kind(path: &str) -> Kind {
+pub fn kind(path: &str) -> Kind {
     let lower = path.to_ascii_lowercase();
 
     if lower.contains("datapacks/") {
@@ -286,7 +286,7 @@ pub async fn capture(
     Ok(warnings)
 }
 
-async fn load_baseline(
+pub async fn load_baseline(
     state: &shared::State,
     experiment: &Experiment,
 ) -> Result<Baseline, anyhow::Error> {
@@ -311,7 +311,7 @@ async fn load_baseline(
 }
 
 /// The text a revert restores, or nothing when the copy did not have the file as text.
-fn restored_text(experiment: &Experiment, baseline: &Baseline, path: &str) -> Option<String> {
+pub fn restored_text(experiment: &Experiment, baseline: &Baseline, path: &str) -> Option<String> {
     Some(reviewed_text(
         FindingLocation::File,
         path,

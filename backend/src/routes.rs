@@ -1,5 +1,6 @@
 use crate::{
     PACKAGE_NAME,
+    apply::{self, Application, Editor, Selection},
     compare::{self, Against, Item, Location},
     experiment::{
         CopySource, Experiment, ExperimentStatus, Filter, NewExperiment, Plan, PlanLimits, now,
@@ -62,6 +63,16 @@ pub fn router() -> OpenApiRouter<State> {
         .route("/experiments/{experiment}/changes", get(show_changes))
         .route("/experiments/{experiment}/diff", get(show_diff))
         .route("/experiments/{experiment}/revert", post(revert))
+        .route(
+            "/experiments/{experiment}/apply",
+            get(show_candidates).post(apply_changes),
+        )
+        .route("/experiments/{experiment}/apply/preview", post(preview))
+        .route(
+            "/experiments/{experiment}/applications",
+            get(list_applications),
+        )
+        .route("/applications/{application}/undo", post(undo_application))
         .route("/experiments/{experiment}/report", get(show_report))
         .route("/runs", get(list_all_runs))
         .route("/runs/{run}", get(show_run).delete(delete_run))
@@ -236,6 +247,11 @@ async fn source_problem(state: &State, source: &Server) -> Result<Option<String>
     if source.status.is_some() {
         return Ok(Some(
             "This server is being installed or restored, or that failed.".into(),
+        ));
+    }
+    if Application::is_active_on(&state.database, source.uuid).await? {
+        return Ok(Some(
+            "Changes of an experiment are being applied to this server.".into(),
         ));
     }
 
@@ -1145,6 +1161,193 @@ async fn revert(
     ApiResponse::new_serialized(json!({})).ok()
 }
 
+/// The original of a comparable experiment, which is only changed after a confirmed preview.
+async fn find_original(state: &State, experiment: &Experiment) -> Result<Server, ApiResponse> {
+    let uuid = experiment
+        .source_server_uuid
+        .filter(|uuid| Some(*uuid) != experiment.server_uuid)
+        .ok_or_else(|| refuse("The original server was deleted."))?;
+
+    Server::by_uuid_optional(&state.database, uuid)
+        .await?
+        .ok_or_else(|| refuse("The original server was deleted."))
+}
+
+async fn show_candidates(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let (experiment, server) = find_comparable(&state, uuid).await?;
+    let original = find_original(&state, &experiment).await?;
+    let problem = match apply::problem(&experiment) {
+        Some(problem) => Some(problem.to_string()),
+        None => source_problem(&state, &original).await?,
+    };
+    let candidates = apply::candidates(&state, &experiment, &server, &original).await?;
+
+    ApiResponse::new_serialized(json!({ "problem": problem, "candidates": candidates })).ok()
+}
+
+/// Refuses everything that must be settled before changes are previewed or applied.
+async fn find_applicable(
+    state: &State,
+    uuid: uuid::Uuid,
+) -> Result<(Experiment, Server, Server), ApiResponse> {
+    let (experiment, server) = find_comparable(state, uuid).await?;
+    if let Some(problem) = apply::problem(&experiment) {
+        return Err(refuse(problem));
+    }
+    refuse_while_testing(state, uuid).await?;
+    let original = find_original(state, &experiment).await?;
+    if let Some(problem) = source_problem(state, &original).await? {
+        return Err(refuse(problem));
+    }
+
+    Ok((experiment, server, original))
+}
+
+#[derive(Deserialize)]
+struct PreviewRequest {
+    files: Vec<Selection>,
+}
+
+async fn preview(
+    state: GetState,
+    Path(uuid): Path<uuid::Uuid>,
+    Payload(data): Payload<PreviewRequest>,
+) -> ApiResponseResult {
+    let (experiment, server, original) = find_applicable(&state, uuid).await?;
+    let edits = apply::plan(&state, &experiment, &server, &original, &data.files).await?;
+    let client = node::client(&state, &original).await?;
+    let is_stopped = matches!(
+        node::server_state(&client, original.uuid).await?,
+        ServerState::Offline
+    );
+
+    ApiResponse::new_serialized(json!({
+        "files": apply::describe_edits(&edits),
+        "token": apply::token(original.uuid, &edits),
+        "server_name": original.name,
+        "is_stopped": is_stopped,
+    }))
+    .ok()
+}
+
+#[derive(Deserialize)]
+struct ApplyRequest {
+    files: Vec<Selection>,
+    /// From the preview that was confirmed.
+    token: String,
+    /// The original's name, entered to confirm.
+    name: String,
+}
+
+async fn apply_changes(
+    state: GetState,
+    user: GetUser,
+    activity: GetAdminActivityLogger,
+    Path(uuid): Path<uuid::Uuid>,
+    Payload(data): Payload<ApplyRequest>,
+) -> ApiResponseResult {
+    let (experiment, server, original) = find_applicable(&state, uuid).await?;
+    if data.name.trim() != original.name.trim() {
+        return Err(invalid("Enter the original server's name to confirm."));
+    }
+    let edits = apply::plan(&state, &experiment, &server, &original, &data.files).await?;
+    if apply::token(original.uuid, &edits) != data.token {
+        return Err(refuse(
+            "Something changed since the preview. Look at a new preview before you apply it.",
+        ));
+    }
+
+    // Runs to its end even when the browser disconnects.
+    let paths: Vec<String> = edits.iter().map(|edit| edit.path.clone()).collect();
+    let original_uuid = original.uuid;
+    let editor = Editor {
+        uuid: user.uuid,
+        name: user.username.to_string(),
+    };
+    let job = tokio::spawn({
+        let state = state.0.clone();
+        async move { apply::apply(&state, &experiment, &original, edits, &editor).await }
+    });
+    let result = job.await?;
+    activity
+        .log(
+            "experiment:apply",
+            json!({
+                "uuid": uuid,
+                "server_uuid": original_uuid,
+                "files": paths,
+                "successful": result.is_ok(),
+            }),
+        )
+        .await;
+
+    ApiResponse::new_serialized(json!({ "application": result?.into_api() })).ok()
+}
+
+async fn list_applications(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let applications: Vec<_> = Application::all(&state.database, uuid)
+        .await?
+        .into_iter()
+        .map(Application::into_api)
+        .collect();
+
+    ApiResponse::new_serialized(json!({ "applications": applications })).ok()
+}
+
+#[derive(Deserialize)]
+struct UndoRequest {
+    /// Replaces files that were changed in the same places since then.
+    #[serde(default)]
+    overwrite: bool,
+}
+
+async fn undo_application(
+    state: GetState,
+    user: GetUser,
+    activity: GetAdminActivityLogger,
+    Path(uuid): Path<uuid::Uuid>,
+    Payload(data): Payload<UndoRequest>,
+) -> ApiResponseResult {
+    let application = Application::by_uuid(&state.database, uuid)
+        .await?
+        .ok_or_else(|| {
+            ApiResponse::error("application not found").with_status(StatusCode::NOT_FOUND)
+        })?;
+    if let Some(server_uuid) = application.server_uuid {
+        let original = Server::by_uuid(&state.database, server_uuid).await?;
+        if let Some(problem) = source_problem(&state, &original).await? {
+            return Err(refuse(problem));
+        }
+    }
+
+    // Runs to its end even when the browser disconnects.
+    let editor = Editor {
+        uuid: user.uuid,
+        name: user.username.to_string(),
+    };
+    let (experiment_uuid, server_uuid) = (application.experiment_uuid, application.server_uuid);
+    let job = tokio::spawn({
+        let state = state.0.clone();
+        async move { apply::undo(&state, &application, data.overwrite, &editor).await }
+    });
+    let result = job.await?;
+    activity
+        .log(
+            "experiment:apply.undo",
+            json!({
+                "uuid": experiment_uuid,
+                "application": uuid,
+                "server_uuid": server_uuid,
+                "overwrite": data.overwrite,
+                "successful": result.is_ok(),
+            }),
+        )
+        .await;
+    result?;
+
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
 async fn show_report(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
     let mut experiment = find(&state, uuid).await?;
     let mut diffs = HashMap::new();
@@ -1159,10 +1362,12 @@ async fn show_report(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiRespon
     }
     let results = TestResult::all(&state.database, uuid).await?;
     let runs = Run::all(&state.database, uuid).await?;
+    let applications = Application::all(&state.database, uuid).await?;
     let report = results::report(
         &experiment,
         &results,
         &runs,
+        &applications,
         experiment.changes.as_deref(),
         &diffs,
     );
@@ -1403,6 +1608,11 @@ async fn delete(
     Payload(data): Payload<DeleteRequest>,
 ) -> ApiResponseResult {
     let experiment = find(&state, uuid).await?;
+    if Application::is_active_for(&state.database, uuid).await? {
+        return Err(refuse(
+            "Changes are being applied to the original. Wait until that is done.",
+        ));
+    }
 
     // The server is gone already, so this only removes the entry from the history.
     if experiment.status == ExperimentStatus::Deleted {

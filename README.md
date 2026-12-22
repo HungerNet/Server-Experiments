@@ -13,6 +13,7 @@ This extension lets superusers create isolated copies of existing servers, so th
 - Tests Minecraft servers automatically: starts the experiment, measures the startup, loads chosen chunks, watches it, and collects the problems in its log.
 - Compares the logs and measurements of up to four test runs, also from different experiments, and shows which problems are new and which are gone.
 - Records tests, a verdict, and a conclusion, and exports everything as a Markdown report.
+- Applies chosen config changes of a successful experiment to the original, after a preview and an explicit confirmation, and undoes them again.
 - Stops experiments when they expire. They are only deleted once a superuser confirms it.
 - Keeps notes and a history of previous experiments, including their results and the list of what was changed.
 
@@ -56,6 +57,29 @@ To test **world generation**, enter the coordinates where it failed before. Chun
 - Logs are kept with the test run, with recognizable secrets replaced. Very long logs lose their middle part, and Docker drops lines from servers that log extremely fast. The log marks both. The last moments of a normal stop can be missing, because Wings removes the container right away.
 - An experiment keeps up to 30 test runs. They stay in the history after the experiment is deleted.
 - Accepting Minecraft's EULA is up to you. An experiment uses the `eula.txt` that was copied.
+
+## Applying changes to the original
+
+This is the only part of the extension that writes to an original server. It repeats config changes, line by line, on the original's current files. It never copies a file over from the experiment, because the review replaced secrets, ports, and addresses there.
+
+1. Choose "It works" on the Results tab.
+2. On the Apply tab, choose the changes. Nothing is selected for you.
+3. Stop the original. The extension does not stop or start it.
+4. Read the preview, which lists every line that changes, and enter the original's name to confirm it. If either server's files change after the preview, it has to be opened again.
+
+What can be applied:
+
+- Only configs. Mods, plugins, datapacks, scripts, and startup settings are listed, but have to be updated by hand. Deleted files are not deleted on the original.
+- Nothing inside a world folder, which includes `world/serverconfig`. Lists of players, `eula.txt`, and `.secret` files are left alone too.
+- A change is blocked if it touches a secret, port, or address that the review checks, even one that you kept there, contains a port that only the experiment uses, or is in a place that was changed on the original as well.
+- `.properties` files are compared by setting, because Minecraft rewrites their order. JSON and TOML files are checked, so a selection that would break them is refused. YAML and other formats are not checked, so read their preview closely.
+
+How it is kept safe:
+
+- The current version of every affected file is stored first, encrypted with the panel's key. Each file is read again right before it is written, and checked afterwards. If anything fails, all files are put back.
+- Undo takes the changes back and keeps what was changed elsewhere in the same files since then. If the same places were changed, it changes nothing unless you choose to overwrite those files with the stored version.
+- If the panel stops in the middle, the entry is marked as interrupted, and undo restores the files.
+- The stored versions stay after the experiment is deleted, until you remove it from the history. They only cover the affected configs, so they do not replace a backup of the server.
 
 ## Access
 

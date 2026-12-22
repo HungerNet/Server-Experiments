@@ -31,6 +31,7 @@ import { downloadTextFile } from '@/lib/download/download.ts';
 import { bytesToString } from '@/lib/format/size.ts';
 import { deleteRun, getRun, getRunLog, getRuns, type Issue, type Run, runsKey } from './api.ts';
 import { useAction } from './ExperimentView.tsx';
+import ListTable from './ListTable.tsx';
 import { RunBadge } from './StatusBadge.tsx';
 
 const maxCompared = 4;
@@ -85,7 +86,7 @@ export function RunTable({
           Select two to {maxCompared} tests. The others are compared with the one you select first.
         </Text>
       </Group>
-      <Table
+      <ListTable
         loading={loading}
         error={error}
         columns={[
@@ -133,7 +134,7 @@ export function RunTable({
             </TableData>
           </TableRow>
         ))}
-      </Table>
+      </ListTable>
     </Stack>
   );
 }
@@ -393,7 +394,7 @@ function RunDetails({ run }: { run: Run }) {
                 {report.crash_files.length > 0 && (
                   <Text size='sm'>Crash report: {report.crash_files.join(', ')}. The log contains it at its end.</Text>
                 )}
-                <Table
+                <ListTable
                   columns={[{ name: 'Kind' }, { name: 'Problem' }, { name: 'Times' }]}
                   empty={<Text c='dimmed'>No errors, and no warnings with an exception or about mods.</Text>}
                 >
@@ -408,7 +409,7 @@ function RunDetails({ run }: { run: Run }) {
                       <TableData>{issue.count}</TableData>
                     </TableRow>
                   ))}
-                </Table>
+                </ListTable>
                 {(issues.length > maxRows || report.issues_truncated) && (
                   <Text size='sm' c='dimmed'>
                     There are more kinds of problems. Download the log to see all of them.
@@ -545,7 +546,7 @@ export function RunComparison() {
                 onChange={(event) => setSearch(event.currentTarget.value)}
               />
             </Group>
-            <Table
+            <ListTable
               columns={[{ name: 'Kind' }, { name: 'Problem' }, ...runs.map(heading)]}
               empty={<Text c='dimmed'>{search ? 'Nothing to show.' : 'These tests had the same problems.'}</Text>}
             >
@@ -562,7 +563,7 @@ export function RunComparison() {
                   ))}
                 </TableRow>
               ))}
-            </Table>
+            </ListTable>
             {found.length > maxRows && (
               <Text size='sm' c='dimmed'>
                 Showing the first {maxRows} of {found.length}. Search to find the others.

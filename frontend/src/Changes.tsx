@@ -5,12 +5,7 @@ import { useState } from 'react';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
-import Table, {
-  TableData,
-  TableRow,
-  TableSelectionCell,
-  tableSelectionHeader,
-} from '@/elements/data-display/Table.tsx';
+import { TableData, TableRow, TableSelectionCell, tableSelectionHeader } from '@/elements/data-display/Table.tsx';
 import { MonacoDiffEditor } from '@/elements/editors/MonacoEditor.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import Spinner from '@/elements/feedback/Spinner.tsx';
@@ -36,6 +31,7 @@ import {
   revertChanges,
 } from './api.ts';
 import { useAction } from './ExperimentView.tsx';
+import ListTable from './ListTable.tsx';
 
 type Against = 'copy' | 'original';
 
@@ -289,7 +285,7 @@ export default function Changes({ experiment }: { experiment: ExperimentDetails 
         />
       </Group>
 
-      <Table
+      <ListTable
         loading={isFetching && !data}
         columns={[
           tableSelectionHeader({
@@ -351,7 +347,7 @@ export default function Changes({ experiment }: { experiment: ExperimentDetails 
             </TableData>
           </TableRow>
         ))}
-      </Table>
+      </ListTable>
       {found.length > visible.length && (
         <Text size='sm' c='dimmed'>
           Showing the first {visible.length} of {found.length}. Search to find the others.

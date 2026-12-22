@@ -1,6 +1,7 @@
 //! What was tested in an experiment, and the report that sums it up.
 
 use crate::{
+    apply::{Application, ApplicationStatus},
     compare::{Change, Comparison, Location, Row},
     experiment::{Experiment, now},
     review::FindingState,
@@ -243,6 +244,7 @@ pub fn report(
     experiment: &Experiment,
     results: &[TestResult],
     runs: &[Run],
+    applications: &[Application],
     comparison: Option<&Comparison>,
     diffs: &HashMap<(Location, String), String>,
 ) -> String {
@@ -305,6 +307,32 @@ pub fn report(
     }
     for run in runs {
         let _ = write!(text, "\n{}", describe_run(run));
+    }
+
+    if !applications.is_empty() {
+        text.push_str("\n## Applied to the original\n\n");
+    }
+    for application in applications {
+        let _ = writeln!(
+            text,
+            "- {} by {}, {}: {}",
+            date(application.created),
+            escape(&application.created_by_name),
+            match application.status {
+                ApplicationStatus::Applying => "in progress",
+                ApplicationStatus::Applied => "applied",
+                ApplicationStatus::Failed => "failed without changing anything",
+                ApplicationStatus::Undoing => "being undone",
+                ApplicationStatus::Undone => "undone again",
+                ApplicationStatus::Interrupted => "interrupted",
+            },
+            application
+                .files
+                .iter()
+                .map(|file| escape(&file.path))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
     }
 
     text.push_str("\n## Changes\n\n");

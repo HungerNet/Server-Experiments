@@ -9,6 +9,9 @@ export const experimentsKey = ['admin', 'server-experiments'] as const;
 /** Kept apart, because refreshing an experiment should not compare all of its files again. */
 export const changesKey = ['admin', 'server-experiment-changes'] as const;
 
+/** Listing what can be applied compares both servers as well. */
+export const candidatesKey = ['admin', 'server-experiment-candidates'] as const;
+
 export const runsKey = ['admin', 'server-experiments', 'runs'] as const;
 
 export type ExperimentStatus = 'creating' | 'review' | 'ready' | 'failed' | 'deleting' | 'deleted';
@@ -145,6 +148,66 @@ export interface Comparison {
   rows: ChangeRow[];
   warnings: string[];
   original_problem: string | null;
+}
+
+/** One change to a config that can be applied by itself. Texts are without secrets. */
+export interface ApplyPart {
+  state: 'ready' | 'done' | 'blocked';
+  reason: string | null;
+  line: number;
+  context_before: string;
+  before: string | null;
+  after: string | null;
+  context_after: string;
+  has_secret: boolean;
+}
+
+export interface ApplyFile {
+  path: string;
+  is_new: boolean;
+  version: string;
+  parts: ApplyPart[];
+}
+
+export interface Candidates {
+  /** Why nothing can be applied right now. */
+  problem: string | null;
+  candidates: {
+    files: ApplyFile[];
+    excluded: { location: 'setting' | 'file'; path: string; change: Change; reason: string }[];
+    warnings: string[];
+  };
+}
+
+export interface Selection {
+  path: string;
+  version: string;
+  parts: number[];
+}
+
+export interface AppliedFile {
+  path: string;
+  is_new: boolean;
+  diff: string;
+}
+
+export interface Preview {
+  files: AppliedFile[];
+  token: string;
+  server_name: string;
+  is_stopped: boolean;
+}
+
+export interface Application {
+  uuid: string;
+  has_server: boolean;
+  status: 'applying' | 'applied' | 'failed' | 'undoing' | 'undone' | 'interrupted';
+  error: string | null;
+  files: AppliedFile[];
+  created_by_name: string;
+  undone_by_name: string | null;
+  created: string;
+  undone: string | null;
 }
 
 export interface Experiment {
@@ -329,6 +392,26 @@ export async function getRuns(experiment?: string): Promise<Run[]> {
 
 export async function getRun(uuid: string): Promise<Run> {
   return (await axiosInstance.get(`${baseUrl}/runs/${uuid}`)).data.run;
+}
+
+export async function getCandidates(uuid: string): Promise<Candidates> {
+  return (await axiosInstance.get(`${baseUrl}/experiments/${uuid}/apply`)).data;
+}
+
+export async function getPreview(uuid: string, files: Selection[]): Promise<Preview> {
+  return (await axiosInstance.post(`${baseUrl}/experiments/${uuid}/apply/preview`, { files })).data;
+}
+
+export async function applyChanges(uuid: string, files: Selection[], token: string, name: string): Promise<void> {
+  await axiosInstance.post(`${baseUrl}/experiments/${uuid}/apply`, { files, token, name });
+}
+
+export async function getApplications(uuid: string): Promise<Application[]> {
+  return (await axiosInstance.get(`${baseUrl}/experiments/${uuid}/applications`)).data.applications;
+}
+
+export async function undoApplication(uuid: string, overwrite: boolean): Promise<void> {
+  await axiosInstance.post(`${baseUrl}/applications/${uuid}/undo`, { overwrite });
 }
 
 export async function getRunLog(uuid: string): Promise<string> {

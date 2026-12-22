@@ -99,6 +99,19 @@ const MAX_TRACKED_FILES: u64 = 10_000;
 const MAX_FINGERPRINT_QUERY: usize = 4000;
 const MAX_FINGERPRINT_FILES: usize = 40;
 
+/// Whether comparisons would look at a file with this name.
+pub fn is_tracked(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+
+    CONFIG_FILES.iter().chain(&TRACKED_FILES).any(|pattern| {
+        let pattern = pattern.trim_start_matches("**/");
+        match pattern.strip_prefix('*') {
+            Some(extension) => name.ends_with(extension),
+            None => name == pattern,
+        }
+    })
+}
+
 /// Turns a failed call into a message that can be shown without exposing internals.
 pub fn node_error(action: &str, error: ApiHttpError) -> anyhow::Error {
     tracing::warn!("a node could not {action}: {error:?}");
@@ -257,7 +270,7 @@ pub async fn delete_files(
             },
         )
         .await
-        .map_err(|error| node_error("remove files from the experiment", error))?;
+        .map_err(|error| node_error("remove files", error))?;
 
     Ok(())
 }
@@ -485,12 +498,24 @@ pub async fn write_text(
     path: &str,
     text: String,
 ) -> Result<(), anyhow::Error> {
+    write_text_as(client, server_uuid, path, text, None).await
+}
+
+/// Wings names the user in the history of the file.
+pub async fn write_text_as(
+    client: &WingsClient,
+    server_uuid: uuid::Uuid,
+    path: &str,
+    text: String,
+    user: Option<uuid::Uuid>,
+) -> Result<(), anyhow::Error> {
     client
         .post_servers_server_files_write(
             server_uuid,
             AsyncRequestReader::new(std::io::Cursor::new(text.into_bytes())),
             &wings_api::servers_server_files_write::post::Query {
                 file: Some(path.into()),
+                user,
                 ..Default::default()
             },
         )

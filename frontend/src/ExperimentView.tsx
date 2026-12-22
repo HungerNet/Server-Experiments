@@ -3,6 +3,7 @@ import {
   faCircleInfo,
   faClipboardCheck,
   faCodeCompare,
+  faFileImport,
   faMagnifyingGlass,
   faTrash,
   faTriangleExclamation,
@@ -43,6 +44,7 @@ import {
   sendPower,
   updateExperiment,
 } from './api.ts';
+import Apply from './Apply.tsx';
 import Changes from './Changes.tsx';
 import Results from './Results.tsx';
 import Review from './Review.tsx';
@@ -155,7 +157,7 @@ function DeleteModal({
       onConfirmed={confirm}
     >
       {isHistory ? (
-        'This removes the notes, results, and list of changes of this experiment, and its test runs with their logs.'
+        'This removes the notes, results, and list of changes of this experiment, its test runs with their logs, and the backups of configs it changed on the original. Those changes stay, but can no longer be undone here.'
       ) : (
         <Stack>
           <Text>
@@ -411,6 +413,13 @@ export default function ExperimentView() {
                 icon: faClipboardCheck,
                 path: '/results',
                 element: <Results key={experiment.uuid} experiment={experiment} />,
+              },
+              {
+                name: 'Apply',
+                icon: faFileImport,
+                path: '/apply',
+                element: <Apply key={experiment.uuid} experiment={experiment} />,
+                hidden: !['ready', 'deleted'].includes(experiment.status),
               },
             ]}
           />

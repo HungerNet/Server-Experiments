@@ -1,7 +1,9 @@
 //! Work that outlives a request: creating experiments, deleting them, and enforcing expiry.
 
 use crate::{
-    LABEL, compare,
+    LABEL,
+    apply::{self, Application},
+    compare,
     experiment::{CopySource, Experiment, ExperimentStatus, Plan, now},
     node,
     review::{Finding, PortMapping, scan_file, scan_variable},
@@ -208,6 +210,13 @@ async fn build(
     let set_stage = |next| *stage.lock().unwrap_or_else(|error| error.into_inner()) = next;
     let plan = &experiment.plan.0;
     let mut warnings = Vec::new();
+
+    // Applying checks for new copies after it is recorded, so one of the two always notices.
+    if Application::is_active_on(&state.database, source.uuid).await? {
+        return Err(error(
+            "Changes are being applied to the original right now. Create the experiment again when that is done.",
+        ));
+    }
 
     let (server, ports) = create_server(state, experiment, source).await?;
     experiment
@@ -764,6 +773,7 @@ pub async fn sweep_forever(state: shared::State) -> Result<(), anyhow::Error> {
 
     recover_lost_jobs(&state).await?;
     runs::recover_lost(&state).await?;
+    apply::recover_lost(&state).await?;
     lock_unapproved(&state).await?;
     expire(&state).await
 }

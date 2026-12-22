@@ -3,12 +3,7 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { useState } from 'react';
 import Button from '@/elements/buttons/Button.tsx';
 import Badge from '@/elements/data-display/Badge.tsx';
-import Table, {
-  TableData,
-  TableRow,
-  TableSelectionCell,
-  tableSelectionHeader,
-} from '@/elements/data-display/Table.tsx';
+import { TableData, TableRow, TableSelectionCell, tableSelectionHeader } from '@/elements/data-display/Table.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
 import Group from '@/elements/layout/Group.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
@@ -24,6 +19,7 @@ import {
   resolveFindings,
 } from './api.ts';
 import { useAction } from './ExperimentView.tsx';
+import ListTable from './ListTable.tsx';
 
 const kinds: Record<FindingKind, { name: string; risk: string }> = {
   discord_webhook: { name: 'Discord webhook', risk: 'Would post to your real channel' },
@@ -136,7 +132,7 @@ export default function Review({ experiment }: { experiment: ExperimentDetails }
         </Group>
       )}
 
-      <Table
+      <ListTable
         columns={[
           tableSelectionHeader({
             checked: selectable.length > 0 && chosen.length === selectable.length,
@@ -185,7 +181,7 @@ export default function Review({ experiment }: { experiment: ExperimentDetails }
             </TableData>
           </TableRow>
         ))}
-      </Table>
+      </ListTable>
     </Stack>
   );
 }

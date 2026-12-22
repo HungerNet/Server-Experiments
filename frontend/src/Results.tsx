@@ -3,7 +3,7 @@ import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { useState } from 'react';
 import ActionIcon from '@/elements/ActionIcon.tsx';
 import Button from '@/elements/buttons/Button.tsx';
-import Table, { TableData, TableRow } from '@/elements/data-display/Table.tsx';
+import { TableData, TableRow } from '@/elements/data-display/Table.tsx';
 import TitleCard from '@/elements/data-display/TitleCard.tsx';
 import Select from '@/elements/input/Select.tsx';
 import TextArea from '@/elements/input/TextArea.tsx';
@@ -25,6 +25,7 @@ import {
 } from './api.ts';
 import { ExportButton } from './Changes.tsx';
 import { useAction } from './ExperimentView.tsx';
+import ListTable from './ListTable.tsx';
 
 const outcomes: { value: Outcome; label: string }[] = [
   { value: 'pending', label: 'Not tested' },
@@ -119,14 +120,14 @@ export default function Results({ experiment }: { experiment: ExperimentDetails 
               </Button>
             </Group>
           </form>
-          <Table
+          <ListTable
             columns={[{ name: 'Test' }, { name: 'Outcome' }, { name: 'Details' }, { name: '' }]}
             empty={<Text c='dimmed'>No tests yet.</Text>}
           >
             {experiment.results.map((result) => (
               <ResultRow key={result.uuid} experiment={experiment} result={result} />
             ))}
-          </Table>
+          </ListTable>
         </Stack>
       </TitleCard>
 

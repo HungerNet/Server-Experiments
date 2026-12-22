@@ -2,12 +2,15 @@ run: true
 version: '1.0-alpha.3'
 description: |
   **New**
-  - Test runs: start an experiment automatically, measure its startup, memory, CPU, and tick time, and collect the errors in its log
-  - Load chosen chunks to check world generation, and generate them again if they exist already
-  - Crashes are explained and their crash reports are kept
-  - Compare up to four test runs, also from different experiments, to see which problems are new or gone
-  - Download the log of every test run, with secrets hidden
-  - Test runs are part of the exported report
+  - Apply config changes of a successful experiment to the original server, line by line
+  - Preview exactly what will change, and confirm it with the server's name
+  - The original keeps its own secrets, ports, and later changes
+  - Affected files are backed up first, put back if anything fails, and can be undone at any time
+
+  **Fixed**
+  - Empty lists now say that there is nothing to show
 
   **Good to know**
-  - Test an unchanged copy first, so that you have something to compare with
+  - Stop the original before you apply or undo changes
+  - Only configs are applied. Update mods, scripts, and startup settings by hand
+  - Worlds are never changed, and neither are configs inside them

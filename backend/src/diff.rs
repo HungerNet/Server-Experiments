@@ -136,6 +136,83 @@ fn edits<'a>(before: &[&'a str], after: &[&'a str]) -> Vec<(Edit, &'a str)> {
     edits
 }
 
+/// Lines of the first version that the second one replaced with others.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Hunk {
+    pub range: Range<usize>,
+    pub lines: Vec<String>,
+}
+
+pub fn hunks(before: &[&str], after: &[&str]) -> Vec<Hunk> {
+    let mut hunks: Vec<Hunk> = Vec::new();
+    let mut position = 0;
+    let mut is_open = false;
+
+    for (edit, line) in edits(before, after) {
+        if edit == Edit::Same {
+            position += 1;
+            is_open = false;
+            continue;
+        }
+        if !is_open {
+            hunks.push(Hunk {
+                range: position..position,
+                lines: Vec::new(),
+            });
+            is_open = true;
+        }
+        if let Some(hunk) = hunks.last_mut() {
+            match edit {
+                Edit::Removed => {
+                    position += 1;
+                    hunk.range.end = position;
+                }
+                _ => hunk.lines.push(line.to_string()),
+            }
+        }
+    }
+
+    hunks
+}
+
+/// Hides the secrets of whole files in excerpts from them. An excerpt alone may not show that it
+/// is part of a secret, for example in the middle of a private key.
+pub struct Masker {
+    path: String,
+    secrets: Vec<String>,
+    numbers: HashMap<String, usize>,
+}
+
+impl Masker {
+    pub fn new(path: &str, texts: &[&str]) -> Self {
+        let secrets = texts
+            .iter()
+            .flat_map(|text| {
+                secret_ranges(path, text)
+                    .into_iter()
+                    .flat_map(|range| text[range].lines().map(|line| line.trim().to_string()))
+            })
+            .collect();
+
+        Self {
+            path: path.into(),
+            secrets,
+            numbers: HashMap::new(),
+        }
+    }
+
+    pub fn mask(&mut self, text: &str) -> String {
+        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+
+        hide(
+            text,
+            secret_ranges(&self.path, text),
+            &secrets,
+            &mut self.numbers,
+        )
+    }
+}
+
 /// A unified diff without file headers, empty when nothing differs.
 pub fn unified(before: &str, after: &str) -> String {
     let edits = edits(
