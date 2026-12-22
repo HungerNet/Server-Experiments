@@ -1,5 +1,5 @@
 run: true
-version: '1.0-alpha.2'
+version: '1.0-alpha.3'
 description: |
   **New**
   - Test runs: start an experiment automatically, measure its startup, memory, CPU, and tick time, and collect the errors in its log
