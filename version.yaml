@@ -1,5 +1,5 @@
 run: true
-version: '1.0-alpha.3'
+version: '1.0-alpha.4'
 description: |
   **New**
   - Apply config changes of a successful experiment to the original server, line by line
