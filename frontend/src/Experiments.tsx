@@ -1,4 +1,4 @@
-import { faPlus } from '@fortawesome/free-solid-svg-icons';
+import { faPlus, faVial } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { useState } from 'react';
 import { Route, Routes, useNavigate } from 'react-router';
@@ -6,12 +6,14 @@ import Button from '@/elements/buttons/Button.tsx';
 import AdminContentContainer from '@/elements/containers/AdminContentContainer.tsx';
 import Table, { TableData, TableRow } from '@/elements/data-display/Table.tsx';
 import TableLink from '@/elements/data-display/TableLink.tsx';
+import Group from '@/elements/layout/Group.tsx';
 import SegmentedControl from '@/elements/layout/SegmentedControl.tsx';
 import FormattedTimestamp from '@/elements/time/FormattedTimestamp.tsx';
 import { useSearchablePaginatedTable } from '@/plugins/resource/useSearchablePaginatedTable.ts';
 import { experimentsKey, getExperiments } from './api.ts';
 import CreateExperiment from './CreateExperiment.tsx';
 import ExperimentView from './ExperimentView.tsx';
+import { AllRuns, RunComparison, RunView } from './Runs.tsx';
 import StatusBadge, { VerdictBadge } from './StatusBadge.tsx';
 
 type Filter = 'active' | 'previous';
@@ -46,13 +48,22 @@ function ExperimentList({ serverUuid }: { serverUuid?: string }) {
       search={search}
       setSearch={setSearch}
       contentRight={
-        <Button
-          onClick={() => navigate(`/admin/experiments/new${serverUuid ? `?server=${serverUuid}` : ''}`)}
-          color='blue'
-          leftSection={<FontAwesomeIcon icon={faPlus} />}
-        >
-          Create
-        </Button>
+        <Group>
+          <Button
+            onClick={() => navigate('/admin/experiments/runs')}
+            variant='default'
+            leftSection={<FontAwesomeIcon icon={faVial} />}
+          >
+            All test runs
+          </Button>
+          <Button
+            onClick={() => navigate(`/admin/experiments/new${serverUuid ? `?server=${serverUuid}` : ''}`)}
+            color='blue'
+            leftSection={<FontAwesomeIcon icon={faPlus} />}
+          >
+            Create
+          </Button>
+        </Group>
       }
     >
       <SegmentedControl
@@ -115,6 +126,9 @@ export default function Experiments() {
     <Routes>
       <Route path='/' element={<ExperimentList />} />
       <Route path='/new' element={<CreateExperiment />} />
+      <Route path='/runs' element={<AllRuns />} />
+      <Route path='/runs/compare' element={<RunComparison />} />
+      <Route path='/runs/:run' element={<RunView />} />
       <Route path='/:id/*' element={<ExperimentView />} />
     </Routes>
   );

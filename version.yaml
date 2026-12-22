@@ -2,11 +2,12 @@ run: true
 version: '1.0-alpha.2'
 description: |
   **New**
-  - Compare an experiment with its copied state and with the original: configs, scripts, mods, plugins, datapacks, and startup settings
-  - View text changes side by side, with secrets hidden
-  - Revert single changes or all of them without undoing the review
-  - Record tests, a verdict, and a conclusion, and keep them in the history
-  - Export a report as Markdown
+  - Test runs: start an experiment automatically, measure its startup, memory, CPU, and tick time, and collect the errors in its log
+  - Load chosen chunks to check world generation, and generate them again if they exist already
+  - Crashes are explained and their crash reports are kept
+  - Compare up to four test runs, also from different experiments, to see which problems are new or gone
+  - Download the log of every test run, with secrets hidden
+  - Test runs are part of the exported report
 
   **Good to know**
-  - Experiments created with 1.0-alpha.1 cannot be compared. Create a new one instead.
+  - Test an unchanged copy first, so that you have something to compare with

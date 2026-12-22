@@ -4,12 +4,14 @@ use crate::{
     compare::{Change, Comparison, Location, Row},
     experiment::{Experiment, now},
     review::FindingState,
+    runs::{Run, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use shared::database::Database;
 use std::{collections::HashMap, fmt::Write};
 
 const MAX_DIFF_LINES: usize = 400;
+const MAX_REPORT_ISSUES: usize = 25;
 const MAX_REPORT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, sqlx::Type)]
@@ -141,10 +143,106 @@ fn code_block(diff: &str) -> String {
     block
 }
 
+fn describe_run(run: &Run) -> String {
+    let mut text = format!(
+        "### {}: {}\n\n- Date: {} by {}\n",
+        match run.status {
+            RunStatus::Running => "Running",
+            RunStatus::Passed => "Passed",
+            RunStatus::Failed => "Failed",
+            RunStatus::Cancelled => "Cancelled",
+        },
+        escape(&run.name),
+        run.created.format("%Y-%m-%d %H:%M UTC"),
+        escape(&run.created_by_name),
+    );
+    if let Some(error) = &run.error {
+        let _ = writeln!(text, "- Reason: {}", escape(error));
+    }
+    let Some(report) = &run.report else {
+        return text;
+    };
+
+    let summary = &report.summary;
+    for (title, value) in [
+        ("Minecraft", summary.minecraft.clone()),
+        ("Loader", summary.loader.clone()),
+        ("Mods", summary.mods.map(|mods| mods.to_string())),
+        (
+            "Startup",
+            report
+                .startup_ms
+                .map(|time| format!("{:.1} s", time as f64 / 1000.0)),
+        ),
+        (
+            "Average tick",
+            summary.tick_mean_ms.map(|time| format!("{time} ms")),
+        ),
+        (
+            "Most memory",
+            (report.memory_peak_bytes > 0)
+                .then(|| format!("{} MiB", report.memory_peak_bytes / 1024 / 1024)),
+        ),
+    ] {
+        if let Some(value) = value {
+            let _ = writeln!(text, "- {title}: {}", escape(&value));
+        }
+    }
+    if !report.chunks.is_empty() {
+        let failed: Vec<String> = report
+            .chunks
+            .iter()
+            .filter(|result| result.loaded == Some(false))
+            .map(|result| {
+                let chunk = &result.chunk;
+                format!("{} {} in {}", chunk.x, chunk.z, chunk.dimension)
+            })
+            .collect();
+        let loaded = report
+            .chunks
+            .iter()
+            .filter(|result| result.loaded == Some(true))
+            .count();
+        let _ = writeln!(
+            text,
+            "- Chunks: {loaded} of {} loaded{}",
+            report.chunks.len(),
+            match failed.is_empty() {
+                true => String::new(),
+                false => format!(". Failed: {}", escape(&failed.join(", "))),
+            }
+        );
+    }
+    let _ = writeln!(
+        text,
+        "- Log: {} errors, {} other warnings with an exception or about mods",
+        report.errors, report.warnings
+    );
+    for issue in summary.issues.iter().take(MAX_REPORT_ISSUES) {
+        let _ = writeln!(
+            text,
+            "  - {}× {}{}",
+            issue.count,
+            escape(&issue.title),
+            match &issue.origin {
+                Some(origin) => format!(" (in {})", escape(origin)),
+                None => String::new(),
+            }
+        );
+    }
+    let hidden = summary.issues.len().saturating_sub(MAX_REPORT_ISSUES);
+    if hidden > 0 {
+        let _ = writeln!(text, "  - {hidden} more kinds of problems");
+    }
+
+    text
+}
+
 /// Writes the report as Markdown. The diffs must not contain secrets.
 pub fn report(
     experiment: &Experiment,
     results: &[TestResult],
+    runs: &[Run],
     comparison: Option<&Comparison>,
     diffs: &HashMap<(Location, String), String>,
 ) -> String {
@@ -200,6 +298,13 @@ pub fn report(
                 details => format!(". {}", escape(details)),
             }
         );
+    }
+
+    if !runs.is_empty() {
+        text.push_str("\n## Automatic tests\n");
+    }
+    for run in runs {
+        let _ = write!(text, "\n{}", describe_run(run));
     }
 
     text.push_str("\n## Changes\n\n");

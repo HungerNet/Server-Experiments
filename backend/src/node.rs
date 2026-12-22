@@ -468,6 +468,17 @@ pub async fn read_text(
     Ok(String::from_utf8(bytes).ok())
 }
 
+/// Reads text that may contain anything, such as the output of a server.
+pub async fn read_lossy(
+    reader: impl tokio::io::AsyncRead + Unpin,
+    max_bytes: u64,
+) -> Result<String, anyhow::Error> {
+    let mut bytes = Vec::new();
+    reader.take(max_bytes).read_to_end(&mut bytes).await?;
+
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub async fn write_text(
     client: &WingsClient,
     server_uuid: uuid::Uuid,

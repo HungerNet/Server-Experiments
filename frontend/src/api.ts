@@ -9,6 +9,8 @@ export const experimentsKey = ['admin', 'server-experiments'] as const;
 /** Kept apart, because refreshing an experiment should not compare all of its files again. */
 export const changesKey = ['admin', 'server-experiment-changes'] as const;
 
+export const runsKey = ['admin', 'server-experiments', 'runs'] as const;
+
 export type ExperimentStatus = 'creating' | 'review' | 'ready' | 'failed' | 'deleting' | 'deleted';
 export type ServerState = 'offline' | 'starting' | 'stopping' | 'running';
 export type PowerAction = 'start' | 'stop' | 'restart' | 'kill';
@@ -45,6 +47,85 @@ export interface TestResult {
   details: string;
   created_by_name: string;
   created: string;
+}
+
+export type RunStatus = 'running' | 'passed' | 'failed' | 'cancelled';
+
+export interface Chunk {
+  dimension: string;
+  x: number;
+  z: number;
+}
+
+export interface ChunkResult extends Chunk {
+  loaded: boolean | null;
+  milliseconds: number | null;
+  errors: number;
+  message: string | null;
+}
+
+/** One kind of problem in a log. The signature stays the same between runs. */
+export interface Issue {
+  signature: string;
+  severity: 'error' | 'warning';
+  title: string;
+  exception: string | null;
+  origin: string | null;
+  detail: string;
+  count: number;
+  is_mod_problem: boolean;
+}
+
+export interface RunReport {
+  startup_ms: number | null;
+  watched_seconds: number;
+  memory_peak_bytes: number;
+  memory_limit_bytes: number;
+  cpu_average: number | null;
+  cpu_peak: number | null;
+  was_paused: boolean;
+  exit_code: number | null;
+  crash_files: string[];
+  removed_files: number;
+  chunks: ChunkResult[];
+  errors: number;
+  warnings: number;
+  minecraft: string | null;
+  loader: string | null;
+  mods: number | null;
+  reported_startup_ms: number | null;
+  behind_count: number;
+  behind_max_ms: number;
+  tick_mean_ms: number | null;
+  tick_p95_ms: number | null;
+  tick_p99_ms: number | null;
+  issues: Issue[];
+  issues_truncated: boolean;
+}
+
+export interface RunOptions {
+  chunks: Chunk[];
+  radius: number;
+  regenerate: boolean;
+  watch_minutes: number;
+  startup_minutes: number;
+  keep_running: boolean;
+}
+
+export interface Run {
+  uuid: string;
+  experiment_uuid: string;
+  experiment_name: string;
+  name: string;
+  status: RunStatus;
+  stage: string | null;
+  error: string | null;
+  options: RunOptions;
+  /** Lists leave out the problems and chunks. */
+  report: RunReport | null;
+  created_by_name: string;
+  created: string;
+  finished: string | null;
 }
 
 export interface ChangeRow {
@@ -238,6 +319,32 @@ export async function revertChanges(uuid: string, rows: ChangeRow[]): Promise<vo
 
 export async function getReport(uuid: string): Promise<string> {
   return (await axiosInstance.get(`${baseUrl}/experiments/${uuid}/report`)).data.report;
+}
+
+/** The tests of one experiment, or the latest ones of all experiments. */
+export async function getRuns(experiment?: string): Promise<Run[]> {
+  return (await axiosInstance.get(experiment ? `${baseUrl}/experiments/${experiment}/runs` : `${baseUrl}/runs`)).data
+    .runs;
+}
+
+export async function getRun(uuid: string): Promise<Run> {
+  return (await axiosInstance.get(`${baseUrl}/runs/${uuid}`)).data.run;
+}
+
+export async function getRunLog(uuid: string): Promise<string> {
+  return (await axiosInstance.get(`${baseUrl}/runs/${uuid}/log`)).data.log;
+}
+
+export async function startRun(experiment: string, name: string, options: RunOptions): Promise<void> {
+  await axiosInstance.post(`${baseUrl}/experiments/${experiment}/runs`, { name, ...options });
+}
+
+export async function cancelRun(uuid: string): Promise<void> {
+  await axiosInstance.post(`${baseUrl}/runs/${uuid}/cancel`);
+}
+
+export async function deleteRun(uuid: string): Promise<void> {
+  await axiosInstance.delete(`${baseUrl}/runs/${uuid}`);
 }
 
 export async function addResult(uuid: string, title: string): Promise<void> {

@@ -6,6 +6,7 @@ import {
   faMagnifyingGlass,
   faTrash,
   faTriangleExclamation,
+  faVial,
 } from '@fortawesome/free-solid-svg-icons';
 import { FontAwesomeIcon } from '@fortawesome/react-fontawesome';
 import { useQueryClient } from '@tanstack/react-query';
@@ -46,6 +47,7 @@ import Changes from './Changes.tsx';
 import Results from './Results.tsx';
 import Review from './Review.tsx';
 import StatusBadge from './StatusBadge.tsx';
+import Tests from './Tests.tsx';
 
 const stages = {
   preparing: 'Creating the server',
@@ -153,7 +155,7 @@ function DeleteModal({
       onConfirmed={confirm}
     >
       {isHistory ? (
-        'This removes the notes, results, and list of changes of this experiment.'
+        'This removes the notes, results, and list of changes of this experiment, and its test runs with their logs.'
       ) : (
         <Stack>
           <Text>
@@ -396,6 +398,13 @@ export default function ExperimentView() {
                 path: '/changes',
                 element: <Changes experiment={experiment} />,
                 hidden: ['creating', 'failed', 'deleting'].includes(experiment.status),
+              },
+              {
+                name: 'Test runs',
+                icon: faVial,
+                path: '/tests',
+                element: <Tests key={experiment.uuid} experiment={experiment} />,
+                hidden: ['creating', 'review', 'failed'].includes(experiment.status),
               },
               {
                 name: 'Results',

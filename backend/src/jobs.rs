@@ -5,6 +5,7 @@ use crate::{
     experiment::{CopySource, Experiment, ExperimentStatus, Plan, now},
     node,
     review::{Finding, PortMapping, scan_file, scan_variable},
+    runs,
 };
 use futures_util::FutureExt;
 use serde_json::json;
@@ -762,6 +763,7 @@ pub async fn sweep_forever(state: shared::State) -> Result<(), anyhow::Error> {
     tokio::time::sleep(SWEEP_INTERVAL).await;
 
     recover_lost_jobs(&state).await?;
+    runs::recover_lost(&state).await?;
     lock_unapproved(&state).await?;
     expire(&state).await
 }

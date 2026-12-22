@@ -9,6 +9,7 @@ use crate::{
     review::{
         FindingLocation, FindingState, apply_fixes, merge_findings, scan_file, scan_variable,
     },
+    runs::{self, Options, Run},
     settings::ExperimentSettings,
 };
 use axum::{
@@ -62,6 +63,14 @@ pub fn router() -> OpenApiRouter<State> {
         .route("/experiments/{experiment}/diff", get(show_diff))
         .route("/experiments/{experiment}/revert", post(revert))
         .route("/experiments/{experiment}/report", get(show_report))
+        .route("/runs", get(list_all_runs))
+        .route("/runs/{run}", get(show_run).delete(delete_run))
+        .route("/runs/{run}/cancel", post(cancel_run))
+        .route("/runs/{run}/log", get(show_run_log))
+        .route(
+            "/experiments/{experiment}/runs",
+            get(list_runs).post(start_run),
+        )
         .route("/experiments/{experiment}/results", post(add_result))
         .route(
             "/experiments/{experiment}/results/{result}",
@@ -744,6 +753,7 @@ async fn power(
     if experiment.status != ExperimentStatus::Ready {
         return Err(refuse("Approve the experiment's review first."));
     }
+    refuse_while_testing(&state, uuid).await?;
     if experiment.is_expired()
         && matches!(
             data.action,
@@ -1110,6 +1120,7 @@ async fn revert(
     if data.items.is_empty() {
         return Err(invalid("Select what to revert."));
     }
+    refuse_while_testing(&state, uuid).await?;
 
     // Runs to its end even when the browser disconnects.
     let items = data.items.clone();
@@ -1147,7 +1158,14 @@ async fn show_report(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiRespon
         experiment.changes = Some(sqlx::types::Json(comparison));
     }
     let results = TestResult::all(&state.database, uuid).await?;
-    let report = results::report(&experiment, &results, experiment.changes.as_deref(), &diffs);
+    let runs = Run::all(&state.database, uuid).await?;
+    let report = results::report(
+        &experiment,
+        &results,
+        &runs,
+        experiment.changes.as_deref(),
+        &diffs,
+    );
 
     ApiResponse::new_serialized(json!({ "report": report })).ok()
 }
@@ -1158,6 +1176,139 @@ struct ResultRequest {
     outcome: Outcome,
     #[serde(default)]
     details: String,
+}
+
+async fn refuse_while_testing(state: &State, uuid: uuid::Uuid) -> Result<(), ApiResponse> {
+    if Run::is_running(&state.database, uuid).await? {
+        return Err(refuse("A test is running. Wait for it or cancel it first."));
+    }
+
+    Ok(())
+}
+
+async fn find_run(state: &State, uuid: uuid::Uuid) -> Result<Run, ApiResponse> {
+    Run::by_uuid(&state.database, uuid)
+        .await?
+        .ok_or_else(|| ApiResponse::error("test not found").with_status(StatusCode::NOT_FOUND))
+}
+
+fn respond_with_runs(runs: Vec<Run>) -> ApiResponseResult {
+    let runs: Vec<_> = runs.into_iter().map(Run::into_api).collect();
+
+    ApiResponse::new_serialized(json!({ "runs": runs })).ok()
+}
+
+async fn list_runs(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    respond_with_runs(Run::list(&state.database, Some(uuid)).await?)
+}
+
+/// The runs of every experiment, to compare them with each other.
+async fn list_all_runs(state: GetState) -> ApiResponseResult {
+    respond_with_runs(Run::list(&state.database, None).await?)
+}
+
+async fn show_run(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let run = find_run(&state, uuid).await?;
+
+    ApiResponse::new_serialized(json!({ "run": run.into_api() })).ok()
+}
+
+async fn show_run_log(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let log = runs::log(&state.database, uuid).await?.ok_or_else(|| {
+        ApiResponse::error("this test has no log").with_status(StatusCode::NOT_FOUND)
+    })?;
+
+    ApiResponse::new_serialized(json!({ "log": log })).ok()
+}
+
+#[derive(Deserialize)]
+struct RunRequest {
+    name: String,
+    #[serde(flatten)]
+    options: Options,
+}
+
+async fn start_run(
+    state: GetState,
+    user: GetUser,
+    activity: GetAdminActivityLogger,
+    Path(uuid): Path<uuid::Uuid>,
+    Payload(data): Payload<RunRequest>,
+) -> ApiResponseResult {
+    let experiment = find(&state, uuid).await?;
+    let name = validate_name(&data.name)?;
+    data.options.validate().map_err(invalid)?;
+    if experiment.status != ExperimentStatus::Ready {
+        return Err(refuse("Approve the experiment's review first."));
+    }
+    if experiment.is_expired() {
+        return Err(refuse("The experiment expired. Extend it to use it again."));
+    }
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM server_experiment_runs WHERE experiment_uuid = $1",
+    )
+    .bind(uuid)
+    .fetch_one(state.database.write())
+    .await?;
+    if count >= runs::MAX_RUNS {
+        return Err(refuse(format!(
+            "An experiment keeps at most {} tests. Delete one first.",
+            runs::MAX_RUNS
+        )));
+    }
+
+    let server = find_server(&state, &experiment).await?;
+    let client = node::client(&state, &server).await?;
+    if !matches!(
+        node::server_state(&client, server.uuid).await?,
+        ServerState::Offline
+    ) {
+        return Err(refuse(
+            "Stop the experiment first, so that its start can be tested.",
+        ));
+    }
+
+    let run = Run::create(&state.database, uuid, name, &data.options, &user.username)
+        .await?
+        .ok_or_else(|| refuse("A test is already running."))?;
+    runs::start(state.0.clone(), experiment, run.clone());
+    activity
+        .log(
+            "experiment:test",
+            json!({ "uuid": uuid, "run": run.uuid, "name": run.name, "options": run.options }),
+        )
+        .await;
+
+    ApiResponse::new_serialized(json!({ "run": run.into_api() })).ok()
+}
+
+async fn cancel_run(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let cancelled = sqlx::query(
+        "UPDATE server_experiment_runs SET cancel_requested = true
+        WHERE uuid = $1 AND status = 'running'",
+    )
+    .bind(uuid)
+    .execute(state.database.write())
+    .await?;
+    if cancelled.rows_affected() == 0 {
+        return Err(refuse("This test is not running anymore."));
+    }
+
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn delete_run(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let deleted =
+        sqlx::query("DELETE FROM server_experiment_runs WHERE uuid = $1 AND status <> 'running'")
+            .bind(uuid)
+            .execute(state.database.write())
+            .await?;
+    if deleted.rows_affected() == 0 {
+        find_run(&state, uuid).await?;
+        return Err(refuse("Cancel the test before you delete it."));
+    }
+
+    ApiResponse::new_serialized(json!({})).ok()
 }
 
 fn validate_result(data: &ResultRequest) -> Result<(), ApiResponse> {
@@ -1271,6 +1422,10 @@ async fn delete(
 
     if data.name.trim() != experiment.name {
         return Err(invalid("Enter the experiment's name to delete it."));
+    }
+    // An unreachable node would keep the test waiting, so forcing does not depend on it.
+    if !data.force {
+        refuse_while_testing(&state, uuid).await?;
     }
     if !experiment
         .transition(

@@ -10,6 +10,8 @@ This extension lets superusers create isolated copies of existing servers, so th
 - Checks the copied configs for things that could still reach production: Discord webhooks and bot tokens, external databases, proxy secrets, passwords, remote addresses, and ports of the original. The experiment stays suspended until a superuser has reviewed the list.
 - Compares the experiment with the moment it was copied and with the original as it is now: configs, scripts, mods, plugins, datapacks, and startup settings. Text files are shown side by side, with secrets replaced by numbers.
 - Reverts single items or all of them. Values that the review replaced stay replaced, so a revert never brings back a tie to production.
+- Tests Minecraft servers automatically: starts the experiment, measures the startup, loads chosen chunks, watches it, and collects the problems in its log.
+- Compares the logs and measurements of up to four test runs, also from different experiments, and shows which problems are new and which are gone.
 - Records tests, a verdict, and a conclusion, and exports everything as a Markdown report.
 - Stops experiments when they expire. They are only deleted once a superuser confirms it.
 - Keeps notes and a history of previous experiments, including their results and the list of what was changed.
@@ -35,6 +37,25 @@ Right after copying, the extension remembers a hash of every tracked file and ke
 - The experiment has to be stopped before a revert, because a running server overwrites its files when it stops.
 - Experiments that were created with `1.0-alpha.1` cannot be compared.
 - Secrets are recognized by their format and by the name of their setting. Read a report before you share it, and keep secrets out of your notes.
+
+## Testing Minecraft
+
+A test run needs a reviewed experiment that is stopped. It passes if the server starts, loads every chunk, keeps running for the chosen time, stops by itself, and writes no crash report. Errors in the log do not fail a test, because most modpacks log some on every start. Compare them instead:
+
+1. Create an experiment and test it once before you change anything.
+2. Change the mods, configs, or version, and test it again.
+3. Select both test runs and compare them. Problems that only the second one has are marked as new.
+
+To test a **Minecraft version upgrade**, change the version on the experiment's own startup page and reinstall it there, or replace its files. Each test run shows the Minecraft and loader version it ran with. A world that was opened by a newer version cannot go back, so create a new experiment to start over.
+
+To test **world generation**, enter the coordinates where it failed before. Chunks that exist already are only loaded, so choose to generate them again. This deletes their region files from the experiment, 32 × 32 chunks each, and never from the original.
+
+- Chunks are loaded with the `forceload` command and checked with `execute if block`, which exist since Minecraft 1.13.1. The chunks are released again afterwards. A chunk that takes longer than 90 seconds fails the test.
+- The average tick comes from `tick query` (Minecraft 1.20.3 or newer), `forge tps`, or `neoforge tps`. Without players it only shows the server's base load, and newer versions pause while nobody is online.
+- A mod is named next to a problem if the stack trace contains its file. That is where to look first, but not always the cause.
+- Logs are kept with the test run, with recognizable secrets replaced. Very long logs lose their middle part, and Docker drops lines from servers that log extremely fast. The log marks both. The last moments of a normal stop can be missing, because Wings removes the container right away.
+- An experiment keeps up to 30 test runs. They stay in the history after the experiment is deleted.
+- Accepting Minecraft's EULA is up to you. An experiment uses the `eula.txt` that was copied.
 
 ## Access
 
