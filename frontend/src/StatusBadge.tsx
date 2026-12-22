@@ -1,5 +1,5 @@
 import Badge from '@/elements/data-display/Badge.tsx';
-import type { Experiment } from './api.ts';
+import type { Experiment, Verdict } from './api.ts';
 
 function describe(experiment: Experiment): [label: string, color: string] {
   switch (experiment.status) {
@@ -29,6 +29,19 @@ function describe(experiment: Experiment): [label: string, color: string] {
     default:
       return ['Node not answering', 'red'];
   }
+}
+
+const verdicts: Record<Verdict, [label: string, color: string]> = {
+  success: ['Works', 'green'],
+  failure: ['Does not work', 'red'],
+  inconclusive: ['Inconclusive', 'gray'],
+};
+
+export function VerdictBadge({ verdict }: { verdict: Verdict | null }) {
+  if (!verdict) return '-';
+  const [label, color] = verdicts[verdict];
+
+  return <Badge color={color}>{label}</Badge>;
 }
 
 export default function StatusBadge({ experiment }: { experiment: Experiment }) {

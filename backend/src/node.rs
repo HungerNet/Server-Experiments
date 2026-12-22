@@ -59,6 +59,46 @@ const IGNORED_FILES: [&str; 17] = [
     "node_modules/",
 ];
 
+/// Files that decide how a server behaves, which is what comparisons look at.
+const TRACKED_FILES: [&str; 14] = [
+    "**/*.jar",
+    "**/*.jar.disabled",
+    "**/*.zip",
+    "**/*.js",
+    "**/*.ts",
+    "**/*.zs",
+    "**/*.sk",
+    "**/*.lua",
+    "**/*.groovy",
+    "**/*.snbt",
+    "**/*.mcfunction",
+    "**/*.mcmeta",
+    "**/*.sh",
+    "**/*.secret",
+];
+
+/// Downloads, caches, and player data, which change without anyone deciding to.
+const UNTRACKED_FILES: [&str; 14] = [
+    "/libraries/",
+    "/versions/",
+    "/logs/",
+    "/crash-reports/",
+    "/cache/",
+    "/.cache/",
+    "/.fabric/",
+    "/bluemap/",
+    "/dynmap/",
+    "/usercache.json",
+    "/usernamecache.json",
+    "userdata/",
+    "playerdata/",
+    "node_modules/",
+];
+const MAX_TRACKED_FILES: u64 = 10_000;
+/// Fingerprints are requested in the URL, which has a limited length.
+const MAX_FINGERPRINT_QUERY: usize = 4000;
+const MAX_FINGERPRINT_FILES: usize = 40;
+
 /// Turns a failed call into a message that can be shown without exposing internals.
 pub fn node_error(action: &str, error: ApiHttpError) -> anyhow::Error {
     tracing::warn!("a node could not {action}: {error:?}");
@@ -227,6 +267,54 @@ pub async fn find_configs(
     server_uuid: uuid::Uuid,
     worlds: &[String],
 ) -> Result<(Vec<String>, bool), anyhow::Error> {
+    let (files, is_truncated) = search_files(
+        client,
+        server_uuid,
+        CONFIG_FILES.to_vec(),
+        &IGNORED_FILES,
+        worlds,
+        &["serverconfig"],
+        Some(MAX_TEXT_BYTES),
+        MAX_CONFIG_FILES,
+    )
+    .await?;
+
+    Ok((
+        files.into_iter().map(|(path, _)| path).collect(),
+        is_truncated,
+    ))
+}
+
+/// Finds the files that comparisons look at, with their sizes.
+pub async fn find_tracked(
+    client: &WingsClient,
+    server_uuid: uuid::Uuid,
+    worlds: &[String],
+) -> Result<(Vec<(String, u64)>, bool), anyhow::Error> {
+    search_files(
+        client,
+        server_uuid,
+        CONFIG_FILES.into_iter().chain(TRACKED_FILES).collect(),
+        &UNTRACKED_FILES,
+        worlds,
+        &["serverconfig", "datapacks"],
+        None,
+        MAX_TRACKED_FILES,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn search_files(
+    client: &WingsClient,
+    server_uuid: uuid::Uuid,
+    include: Vec<&str>,
+    exclude: &[&str],
+    worlds: &[String],
+    world_folders: &[&str],
+    max_size: Option<u64>,
+    limit: u64,
+) -> Result<(Vec<(String, u64)>, bool), anyhow::Error> {
     let response = client
         .post_servers_server_files_search(
             server_uuid,
@@ -234,8 +322,8 @@ pub async fn find_configs(
                 root: "/".into(),
                 path_filter: Some(
                     wings_api::servers_server_files_search::post::RequestBodyPathFilter {
-                        include: CONFIG_FILES.iter().map(|&glob| glob.into()).collect(),
-                        exclude: IGNORED_FILES
+                        include: include.into_iter().map(Into::into).collect(),
+                        exclude: exclude
                             .iter()
                             .map(|&glob| glob.into())
                             .chain(
@@ -244,38 +332,95 @@ pub async fn find_configs(
                                     .map(|world| format!("/{}/*", escape_glob(world)).into()),
                             )
                             .chain(
-                                // Worlds keep per-world mod configs, which are scanned.
-                                worlds.iter().map(|world| {
-                                    format!("!/{}/serverconfig/", escape_glob(world)).into()
+                                // Worlds keep per-world mod configs and datapacks.
+                                worlds.iter().flat_map(|world| {
+                                    world_folders.iter().map(move |folder| {
+                                        format!("!/{}/{folder}/", escape_glob(world)).into()
+                                    })
                                 }),
                             )
                             .collect(),
                         case_insensitive: true,
                     },
                 ),
-                size_filter: Some(
+                size_filter: max_size.map(|max| {
                     wings_api::servers_server_files_search::post::RequestBodySizeFilter {
                         min: 1,
-                        max: MAX_TEXT_BYTES,
-                    },
-                ),
+                        max,
+                    }
+                }),
                 content_filter: None,
-                per_page: MAX_CONFIG_FILES,
+                per_page: limit,
             },
         )
         .await
-        .map_err(|error| node_error("search the copied configs", error))?;
-    let is_truncated = response.results.len() as u64 >= MAX_CONFIG_FILES;
+        .map_err(|error| node_error("search the server's files", error))?;
+    let is_truncated = response.results.len() as u64 >= limit;
 
     Ok((
         response
             .results
             .into_iter()
             .filter(|entry| entry.file)
-            .map(|entry| entry.name.trim_start_matches('/').to_string())
+            .map(|entry| (entry.name.trim_start_matches('/').to_string(), entry.size))
             .collect(),
         is_truncated,
     ))
+}
+
+/// SHA-256 hashes of files. Files that no longer exist are missing from the result.
+pub async fn fingerprints(
+    client: &WingsClient,
+    server_uuid: uuid::Uuid,
+    paths: Vec<String>,
+) -> Result<HashMap<String, String>, anyhow::Error> {
+    let mut batches: Vec<Vec<String>> = Vec::new();
+    let mut length = 0;
+    for path in paths {
+        // Escaping can triple the length of a name.
+        let path_length = path.len() * 3 + 7;
+        match batches.last_mut() {
+            Some(batch)
+                if batch.len() < MAX_FINGERPRINT_FILES
+                    && length + path_length <= MAX_FINGERPRINT_QUERY =>
+            {
+                length += path_length;
+                batch.push(path);
+            }
+            _ => {
+                length = path_length;
+                batches.push(vec![path]);
+            }
+        }
+    }
+
+    let mut responses = futures_util::stream::iter(batches)
+        .map(|batch| async move {
+            client
+                .get_servers_server_files_fingerprints(
+                    server_uuid,
+                    &wings_api::servers_server_files_fingerprints::get::Query {
+                        algorithm: Some(wings_api::Algorithm::Sha256),
+                        files: Some(batch.into_iter().map(Into::into).collect()),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+        .buffer_unordered(4);
+
+    let mut hashes = HashMap::new();
+    while let Some(response) = responses.next().await {
+        hashes.extend(
+            response
+                .map_err(|error| node_error("compare the server's files", error))?
+                .fingerprints
+                .into_iter()
+                .map(|(path, hash)| (path.to_string(), hash.to_string())),
+        );
+    }
+
+    Ok(hashes)
 }
 
 fn escape_glob(name: &str) -> String {

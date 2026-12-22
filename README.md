@@ -8,8 +8,11 @@ This extension lets superusers create isolated copies of existing servers, so th
 - Lets you choose what to copy. A world can be copied, left out, or reduced to its seed and settings so that it generates new chunks.
 - Checks disk space, free ports, and the state of the original before anything is copied, and stops if the original is started during the copy.
 - Checks the copied configs for things that could still reach production: Discord webhooks and bot tokens, external databases, proxy secrets, passwords, remote addresses, and ports of the original. The experiment stays suspended until a superuser has reviewed the list.
+- Compares the experiment with the moment it was copied and with the original as it is now: configs, scripts, mods, plugins, datapacks, and startup settings. Text files are shown side by side, with secrets replaced by numbers.
+- Reverts single items or all of them. Values that the review replaced stay replaced, so a revert never brings back a tie to production.
+- Records tests, a verdict, and a conclusion, and exports everything as a Markdown report.
 - Stops experiments when they expire. They are only deleted once a superuser confirms it.
-- Keeps notes and a history of previous experiments.
+- Keeps notes and a history of previous experiments, including their results and the list of what was changed.
 
 It works with any egg, because an experiment uses the egg, image, and startup command of the original.
 
@@ -22,6 +25,16 @@ Databases, schedules, mounts, and subusers are never copied. These limits are wo
 - **Disk space.** Nodes only report the space of their main disk. If servers are stored on another disk, check its space yourself and confirm it when creating the experiment.
 - **Backups.** Wings cannot restore a backup to a suspended server, so the experiment is briefly not suspended during a restore. It is not started, and it is locked again afterwards.
 - **Other administrators.** An experiment is a regular server. Administrators who may manage all servers can also open it through the panel's own pages, and unsuspend it there. The extension suspends it again if it has not been reviewed.
+
+## Comparing and reverting
+
+Right after copying, the extension remembers a hash of every tracked file and keeps the text of the configs and scripts, encrypted with the panel's key. It deletes them together with the experiment's server.
+
+- Worlds, player data, logs, and caches are not compared. A new date or order in a `.properties` file does not count as a change, because Minecraft rewrites those files on every start.
+- Only text is kept. A removed or replaced mod is copied back from the original, which works as long as the original still has exactly that file.
+- The experiment has to be stopped before a revert, because a running server overwrites its files when it stops.
+- Experiments that were created with `1.0-alpha.1` cannot be compared.
+- Secrets are recognized by their format and by the name of their setting. Read a report before you share it, and keep secrets out of your notes.
 
 ## Access
 

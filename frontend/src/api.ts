@@ -6,6 +6,8 @@ const baseUrl = '/api/admin/extensions/dev.hungernet.serverexperiments';
 export const SUPERUSER = 'server-experiments.superuser';
 
 export const experimentsKey = ['admin', 'server-experiments'] as const;
+/** Kept apart, because refreshing an experiment should not compare all of its files again. */
+export const changesKey = ['admin', 'server-experiment-changes'] as const;
 
 export type ExperimentStatus = 'creating' | 'review' | 'ready' | 'failed' | 'deleting' | 'deleted';
 export type ServerState = 'offline' | 'starting' | 'stopping' | 'running';
@@ -32,6 +34,38 @@ export interface Finding {
   state: 'open' | 'fixed' | 'kept';
 }
 
+export type Verdict = 'success' | 'failure' | 'inconclusive';
+export type Outcome = 'pending' | 'passed' | 'failed';
+export type Change = 'added' | 'changed' | 'removed';
+
+export interface TestResult {
+  uuid: string;
+  title: string;
+  outcome: Outcome;
+  details: string;
+  created_by_name: string;
+  created: string;
+}
+
+export interface ChangeRow {
+  location: 'setting' | 'file';
+  path: string;
+  kind: 'setting' | 'config' | 'mod' | 'datapack' | 'script' | 'other';
+  change: Change | null;
+  original_change: Change | null;
+  matches_original: boolean;
+  size: number | null;
+  is_text: boolean;
+  can_revert: boolean;
+}
+
+export interface Comparison {
+  compared: string;
+  rows: ChangeRow[];
+  warnings: string[];
+  original_problem: string | null;
+}
+
 export interface Experiment {
   uuid: string;
   name: string;
@@ -46,6 +80,7 @@ export interface Experiment {
   progress: { bytes: number; total: number };
   cancel_requested: boolean;
   open_findings: number;
+  verdict: Verdict | null;
   is_expired: boolean;
   created: string;
   approved: string | null;
@@ -66,6 +101,8 @@ export interface ExperimentDetails extends Experiment {
   ports: { from: number; to: number }[];
   findings: Finding[];
   warnings: string[];
+  conclusion: string;
+  results: TestResult[];
 }
 
 export interface Settings {
@@ -152,7 +189,7 @@ export async function createExperiment(options: CreateExperiment): Promise<Exper
 
 export async function updateExperiment(
   uuid: string,
-  changes: { name?: string; notes?: string; expires_in_days?: number },
+  changes: { name?: string; notes?: string; expires_in_days?: number; conclusion?: string; verdict?: Verdict | '' },
 ): Promise<void> {
   await axiosInstance.patch(`${baseUrl}/experiments/${uuid}`, changes);
 }
@@ -179,6 +216,40 @@ export async function approveExperiment(uuid: string, acceptOpen: boolean): Prom
 
 export async function deleteExperiment(uuid: string, name: string, force: boolean): Promise<void> {
   await axiosInstance.delete(`${baseUrl}/experiments/${uuid}`, { data: { name, force } });
+}
+
+export async function getChanges(uuid: string): Promise<Comparison | null> {
+  return (await axiosInstance.get(`${baseUrl}/experiments/${uuid}/changes`)).data.comparison;
+}
+
+export async function getDiff(
+  uuid: string,
+  { location, path }: Pick<ChangeRow, 'location' | 'path'>,
+  against: 'copy' | 'original',
+): Promise<{ before: string; after: string }> {
+  return (await axiosInstance.get(`${baseUrl}/experiments/${uuid}/diff`, { params: { location, path, against } })).data;
+}
+
+export async function revertChanges(uuid: string, rows: ChangeRow[]): Promise<void> {
+  await axiosInstance.post(`${baseUrl}/experiments/${uuid}/revert`, {
+    items: rows.map(({ location, path }) => ({ location, path })),
+  });
+}
+
+export async function getReport(uuid: string): Promise<string> {
+  return (await axiosInstance.get(`${baseUrl}/experiments/${uuid}/report`)).data.report;
+}
+
+export async function addResult(uuid: string, title: string): Promise<void> {
+  await axiosInstance.post(`${baseUrl}/experiments/${uuid}/results`, { title, outcome: 'pending' });
+}
+
+export async function updateResult(uuid: string, { uuid: result, title, outcome, details }: TestResult): Promise<void> {
+  await axiosInstance.patch(`${baseUrl}/experiments/${uuid}/results/${result}`, { title, outcome, details });
+}
+
+export async function deleteResult(uuid: string, result: string): Promise<void> {
+  await axiosInstance.delete(`${baseUrl}/experiments/${uuid}/results/${result}`);
 }
 
 export async function getSettings(): Promise<Settings> {

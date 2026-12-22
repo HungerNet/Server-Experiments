@@ -1,7 +1,7 @@
 //! Work that outlives a request: creating experiments, deleting them, and enforcing expiry.
 
 use crate::{
-    LABEL,
+    LABEL, compare,
     experiment::{CopySource, Experiment, ExperimentStatus, Plan, now},
     node,
     review::{Finding, PortMapping, scan_file, scan_variable},
@@ -29,6 +29,7 @@ const TICK: Duration = Duration::from_secs(2);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// How long a job may stay silent before it counts as lost, for example after a panel restart.
 const LOST_AFTER: chrono::Duration = chrono::Duration::minutes(2);
+const LAST_COMPARISON: Duration = Duration::from_secs(20);
 /// How long an expired server gets to stop by itself.
 const STOP_GRACE: chrono::Duration = chrono::Duration::minutes(5);
 
@@ -66,7 +67,7 @@ fn error(message: impl Into<String>) -> anyhow::Error {
     DisplayError::new(message.into()).into()
 }
 
-fn describe(error: &anyhow::Error) -> String {
+pub fn describe(error: &anyhow::Error) -> String {
     extract_readable_message(error).map_or_else(
         || "Something went wrong inside the panel. Its log has the details.".into(),
         |(message, _)| message,
@@ -244,6 +245,9 @@ async fn build(
     set_stage(Stage::Reviewing);
     warnings.extend(source_warnings(state, source).await?);
     let findings = scan(state, &server, &ports, &mut warnings).await?;
+    // The server was updated above, so its settings are read again.
+    let server = Server::by_uuid(&state.database, server.uuid).await?;
+    warnings.extend(compare::capture(state, experiment, &server).await?);
 
     if !experiment
         .finish_creation(&state.database, &findings, &warnings)
@@ -695,6 +699,24 @@ pub async fn delete(
 
     let result = async {
         let server = Server::by_uuid(&state.database, server_uuid).await?;
+        // The history keeps a list of the changes. Deleting never waits long for it.
+        if matches!(
+            experiment.status,
+            ExperimentStatus::Review | ExperimentStatus::Ready
+        ) && !force
+        {
+            match tokio::time::timeout(
+                LAST_COMPARISON,
+                compare::compare(state, experiment, &server),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!("failed to compare before deleting: {error:?}"),
+                Err(_) => tracing::warn!("comparing before deleting took too long"),
+            }
+        }
+
         // A copy can still be running if the panel was restarted while it was in progress.
         if experiment.status == ExperimentStatus::Failed
             && let Err(error) = node::abort_copies(state, server_uuid).await
@@ -783,6 +805,14 @@ async fn recover_lost_jobs(state: &shared::State) -> Result<(), anyhow::Error> {
         WHERE status IN ('review', 'ready') AND server_uuid IS NULL",
     )
     .bind(now())
+    .execute(state.database.write())
+    .await?;
+
+    // Copied configs are of no use without the server.
+    sqlx::query(
+        "DELETE FROM server_experiment_baselines USING server_experiments
+        WHERE server_experiments.uuid = experiment_uuid AND server_experiments.status = 'deleted'",
+    )
     .execute(state.database.write())
     .await?;
 

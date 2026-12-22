@@ -2,8 +2,11 @@ run: true
 version: '1.0-alpha.1'
 description: |
   **New**
-  - Create an isolated copy of a server from its files or from a backup, on any node
-  - Choose which files to copy, and keep a world's seed without its chunks
-  - Disk space, port, and running server checks before anything is copied
-  - Review of copied configs for webhooks, bot tokens, databases, proxies, and ports before the copy can start
-  - Expiry, notes, power controls, and a history of previous experiments
+  - Compare an experiment with its copied state and with the original: configs, scripts, mods, plugins, datapacks, and startup settings
+  - View text changes side by side, with secrets hidden
+  - Revert single changes or all of them without undoing the review
+  - Record tests, a verdict, and a conclusion, and keep them in the history
+  - Export a report as Markdown
+
+  **Good to know**
+  - Experiments created with 1.0-alpha.1 cannot be compared. Create a new one instead.

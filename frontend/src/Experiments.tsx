@@ -12,13 +12,14 @@ import { useSearchablePaginatedTable } from '@/plugins/resource/useSearchablePag
 import { experimentsKey, getExperiments } from './api.ts';
 import CreateExperiment from './CreateExperiment.tsx';
 import ExperimentView from './ExperimentView.tsx';
-import StatusBadge from './StatusBadge.tsx';
+import StatusBadge, { VerdictBadge } from './StatusBadge.tsx';
 
 type Filter = 'active' | 'previous';
 
 const columns = [
   { name: 'Name' },
   { name: 'Status' },
+  { name: 'Result' },
   { name: 'Original server' },
   { name: 'Node' },
   { name: 'Created by' },
@@ -79,6 +80,9 @@ function ExperimentList({ serverUuid }: { serverUuid?: string }) {
             </TableData>
             <TableData>
               <StatusBadge experiment={experiment} />
+            </TableData>
+            <TableData>
+              <VerdictBadge verdict={experiment.verdict} />
             </TableData>
             <TableData>
               {experiment.source.uuid ? (

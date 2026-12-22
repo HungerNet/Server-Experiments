@@ -1,4 +1,8 @@
-use crate::review::{Finding, PortMapping};
+use crate::{
+    compare::Comparison,
+    results::Verdict,
+    review::{Finding, PortMapping},
+};
 use chrono::{NaiveDateTime, Utc};
 use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
@@ -67,6 +71,10 @@ pub struct Experiment {
     pub port_map: Json<Vec<PortMapping>>,
     pub findings: Json<Vec<Finding>>,
     pub warnings: Json<Vec<String>>,
+    pub verdict: Option<Verdict>,
+    pub conclusion: String,
+    /// The last comparison, which stays available after the server is deleted.
+    pub changes: Option<Json<Comparison>>,
     pub progress_bytes: i64,
     pub progress_total: i64,
     pub cancel_requested: bool,
@@ -430,6 +438,7 @@ impl Experiment {
                     },
                     "cancel_requested": experiment.cancel_requested,
                     "open_findings": open_findings,
+                    "verdict": experiment.verdict,
                     "is_expired": experiment.is_expired(),
                     "created": experiment.created.and_utc(),
                     "approved": experiment.approved.map(|date| date.and_utc()),
@@ -441,6 +450,7 @@ impl Experiment {
                     value["ports"] = json!(experiment.port_map);
                     value["findings"] = json!(experiment.findings);
                     value["warnings"] = json!(experiment.warnings);
+                    value["conclusion"] = json!(experiment.conclusion);
                 }
 
                 value

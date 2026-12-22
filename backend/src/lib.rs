@@ -7,9 +7,12 @@ use shared::{
 };
 use std::sync::Arc;
 
+mod compare;
+mod diff;
 mod experiment;
 mod jobs;
 mod node;
+mod results;
 mod review;
 mod routes;
 mod settings;

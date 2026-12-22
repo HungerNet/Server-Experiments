@@ -1,6 +1,8 @@
 import {
   faArrowUpRightFromSquare,
   faCircleInfo,
+  faClipboardCheck,
+  faCodeCompare,
   faMagnifyingGlass,
   faTrash,
   faTriangleExclamation,
@@ -40,6 +42,8 @@ import {
   sendPower,
   updateExperiment,
 } from './api.ts';
+import Changes from './Changes.tsx';
+import Results from './Results.tsx';
 import Review from './Review.tsx';
 import StatusBadge from './StatusBadge.tsx';
 
@@ -149,7 +153,7 @@ function DeleteModal({
       onConfirmed={confirm}
     >
       {isHistory ? (
-        'This removes the notes and review of this experiment.'
+        'This removes the notes, results, and list of changes of this experiment.'
       ) : (
         <Stack>
           <Text>
@@ -385,6 +389,19 @@ export default function ExperimentView() {
                 path: '/review',
                 element: <Review experiment={experiment} />,
                 hidden: experiment.status === 'creating' || experiment.status === 'failed',
+              },
+              {
+                name: 'Changes',
+                icon: faCodeCompare,
+                path: '/changes',
+                element: <Changes experiment={experiment} />,
+                hidden: ['creating', 'failed', 'deleting'].includes(experiment.status),
+              },
+              {
+                name: 'Results',
+                icon: faClipboardCheck,
+                path: '/results',
+                element: <Results key={experiment.uuid} experiment={experiment} />,
               },
             ]}
           />

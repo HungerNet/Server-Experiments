@@ -76,6 +76,17 @@ static DATABASE_URL: LazyLock<Regex> = LazyLock::new(|| {
     )
     .unwrap()
 });
+static URL_CREDENTIALS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"://([^/\s:@"']*:[^/\s@"']+)@"#).unwrap());
+static PRIVATE_KEY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*-----|\z)").unwrap()
+});
+static SECRET_ARGUMENT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)([\w.-]*(?:passw|secret|token|api-?key|access-?key|private-?key)[\w.-]*)[= ]([^\s"'&,;]+)"#,
+    )
+    .unwrap()
+});
 static KEY_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\s*(?:-\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w.\- ]*?))\s*[:=]\s*(.*)$"#)
         .unwrap()
@@ -172,6 +183,19 @@ fn database_preview(url: &str) -> String {
     }
 }
 
+fn is_secret(key: &str, value: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    // Plain numbers are limits such as `max-tokens`, unless they are a password.
+    SECRET_KEYS.iter().any(|secret| normalized.contains(secret))
+        && !is_placeholder(value)
+        && (normalized.contains("passw") || value.parse::<f64>().is_err())
+}
+
 struct Classified {
     kind: FindingKind,
     preview: String,
@@ -213,17 +237,10 @@ fn classify(path: &str, key: &str, value: &str, ports: &[PortMapping]) -> Option
         return None;
     }
 
-    let normalized: String = key
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    if SECRET_KEYS.iter().any(|secret| normalized.contains(secret)) {
-        let is_password = normalized.contains("passw");
+    if is_secret(key, value) {
         // Sentences are messages about a password, except where the format is known.
         let is_text = value.contains(' ') && file_name != "server.properties";
-        let is_number = value.parse::<f64>().is_ok();
-        if !is_text && (is_password || !is_number) {
+        if !is_text {
             return Some(Classified {
                 kind: FindingKind::Secret,
                 preview: hidden(value),
@@ -418,6 +435,98 @@ pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
         }
     }
     matches
+}
+
+/// Everything that has to be hidden before a text is shown or exported. This is stricter than the
+/// review: comments count too, and so do sentences, which can be passphrases.
+pub fn secret_ranges(path: &str, text: &str) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = scan_file(path, text, &[])
+        .into_iter()
+        .filter(|found| {
+            matches!(
+                found.finding.kind,
+                FindingKind::DiscordWebhook
+                    | FindingKind::DiscordToken
+                    | FindingKind::Database
+                    | FindingKind::Secret
+            )
+        })
+        .map(|found| found.range)
+        .collect();
+
+    for regex in [&*WEBHOOK, &*DATABASE_URL, &*BOT_TOKEN, &*PRIVATE_KEY] {
+        ranges.extend(regex.find_iter(text).map(|found| found.range()));
+    }
+    ranges.extend(
+        URL_CREDENTIALS
+            .captures_iter(text)
+            .filter_map(|captures| Some(captures.get(1)?.range())),
+    );
+    ranges.extend(SECRET_ARGUMENT.captures_iter(text).filter_map(|captures| {
+        let (key, value) = (captures.get(1)?, captures.get(2)?);
+        // `key value` only counts for command line flags, otherwise it is a sentence.
+        let is_argument = text[key.end()..].starts_with('=') || key.as_str().starts_with('-');
+        (is_argument && is_secret(key.as_str(), value.as_str())).then(|| value.range())
+    }));
+
+    let mut offset = 0;
+    for full_line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += full_line.len();
+        let line = full_line.trim_end_matches(['\r', '\n']);
+        let content = line.trim_start_matches(['#', '/', ';', '!', ' ', '\t']);
+        let start = start + line.len() - content.len();
+
+        if let Some(captures) = KEY_LINE.captures(content)
+            && let Some(key) = captures
+                .get(1)
+                .or_else(|| captures.get(2))
+                .or_else(|| captures.get(3))
+            && let Some(raw) = captures.get(4)
+        {
+            let range = value_range(path, content, raw.range());
+            if is_secret(key.as_str(), &content[range.clone()]) {
+                ranges.push(start + range.start..start + range.end);
+            }
+        }
+        for captures in QUOTED_PAIR.captures_iter(content) {
+            if let (Some(key), Some(value)) = (captures.get(1), captures.get(2))
+                && is_secret(key.as_str(), value.as_str())
+            {
+                ranges.push(start + value.start()..start + value.end());
+            }
+        }
+    }
+    ranges.retain(|range| !range.is_empty());
+
+    ranges
+}
+
+/// The text that a revert restores: the copied text with the review's changes. Values the review
+/// does not know are changed too, so a revert never brings back an unreviewed tie to production.
+pub fn reviewed_text(
+    location: FindingLocation,
+    target: &str,
+    copied: &str,
+    ports: &[PortMapping],
+    findings: &[Finding],
+) -> String {
+    let matches = match location {
+        FindingLocation::File => scan_file(target, copied, ports),
+        FindingLocation::Variable => scan_variable(target, copied, ports).into_iter().collect(),
+    };
+    let ids: Vec<String> = matches
+        .iter()
+        .map(|found| &found.finding.id)
+        .filter(|id| {
+            !findings
+                .iter()
+                .any(|finding| finding.id == **id && finding.state != FindingState::Fixed)
+        })
+        .cloned()
+        .collect();
+
+    apply_fixes(copied, &matches, &ids).0
 }
 
 /// Startup variables hold a bare value, so the whole value is replaced.
@@ -722,5 +831,73 @@ mod tests {
                 .iter()
                 .all(|finding| finding.state == FindingState::Fixed)
         );
+    }
+
+    #[test]
+    fn hidden_values_cover_more_than_the_review() {
+        for (path, text, secret) in [
+            ("a.yml", "# token: abcdef123", "abcdef123"),
+            (
+                "a.yml",
+                "password: 'correct horse battery'",
+                "correct horse battery",
+            ),
+            (
+                "a.txt",
+                "see https://user:hunter2@git.example.com/x",
+                "user:hunter2",
+            ),
+            ("startup", "java -Dbot.token=abc123 -jar a.jar", "abc123"),
+            ("startup", "run --api-key abc123 --fast", "abc123"),
+            ("a.json", r#"{"a": {"apiKey": "k-1"}}"#, "k-1"),
+            (
+                "k.txt",
+                "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----",
+                "abc",
+            ),
+        ] {
+            assert!(
+                secret_ranges(path, text)
+                    .iter()
+                    .any(|range| text[range.clone()].contains(secret)),
+                "{text}"
+            );
+        }
+        for text in [
+            "max-tokens: 100",
+            "the token is shown here",
+            "view-distance: 10",
+        ] {
+            assert!(secret_ranges("a.yml", text).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn reverting_never_restores_unreviewed_values() {
+        let copied = "enable-rcon=true\nrcon.password=hunter2\nmotd=hi\n";
+        let mut findings: Vec<Finding> = scan_file("server.properties", copied, &[])
+            .into_iter()
+            .map(|found| found.finding)
+            .collect();
+        let restore = |findings: &[Finding]| {
+            reviewed_text(
+                FindingLocation::File,
+                "server.properties",
+                copied,
+                &[],
+                findings,
+            )
+        };
+        let safe = "enable-rcon=false\nrcon.password=\nmotd=hi\n";
+
+        assert_eq!(restore(&[]), safe);
+        for finding in &mut findings {
+            finding.state = FindingState::Fixed;
+        }
+        assert_eq!(restore(&findings), safe);
+        for finding in &mut findings {
+            finding.state = FindingState::Kept;
+        }
+        assert_eq!(restore(&findings), copied);
     }
 }

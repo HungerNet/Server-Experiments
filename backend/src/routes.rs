@@ -1,9 +1,11 @@
 use crate::{
     PACKAGE_NAME,
+    compare::{self, Against, Item, Location},
     experiment::{
         CopySource, Experiment, ExperimentStatus, Filter, NewExperiment, Plan, PlanLimits, now,
     },
     jobs, node,
+    results::{self, Outcome, TestResult},
     review::{
         FindingLocation, FindingState, apply_fixes, merge_findings, scan_file, scan_variable,
     },
@@ -14,7 +16,7 @@ use axum::{
     http::StatusCode,
     middleware::Next,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -36,6 +38,8 @@ use utoipa_axum::router::OpenApiRouter;
 use wings_api::{ServerPowerAction, ServerState};
 
 const MAX_NAME_CHARS: usize = 100;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_RESULTS: usize = 200;
 const MAX_NOTES_CHARS: usize = 10_000;
 const MAX_EXPIRY_DAYS: u32 = 365;
 const MIB: u64 = 1024 * 1024;
@@ -54,6 +58,15 @@ pub fn router() -> OpenApiRouter<State> {
         .route("/experiments/{experiment}/findings", post(resolve_findings))
         .route("/experiments/{experiment}/rescan", post(rescan))
         .route("/experiments/{experiment}/approve", post(approve))
+        .route("/experiments/{experiment}/changes", get(show_changes))
+        .route("/experiments/{experiment}/diff", get(show_diff))
+        .route("/experiments/{experiment}/revert", post(revert))
+        .route("/experiments/{experiment}/report", get(show_report))
+        .route("/experiments/{experiment}/results", post(add_result))
+        .route(
+            "/experiments/{experiment}/results/{result}",
+            patch(update_result).delete(delete_result),
+        )
         .route_layer(axum::middleware::from_fn(require_superuser))
 }
 
@@ -105,9 +118,12 @@ async fn find_server(state: &State, experiment: &Experiment) -> Result<Server, A
 
 async fn respond(state: &State, uuid: uuid::Uuid) -> ApiResponseResult {
     let experiment = find(state, uuid).await?;
-    let experiment = Experiment::into_api(state, vec![experiment], true)
+    let results = TestResult::all(&state.database, uuid).await?;
+    let mut experiment = Experiment::into_api(state, vec![experiment], true)
         .await?
-        .pop();
+        .pop()
+        .unwrap_or_default();
+    experiment["results"] = json!(results);
 
     ApiResponse::new_serialized(json!({ "experiment": experiment })).ok()
 }
@@ -620,6 +636,9 @@ struct UpdateRequest {
     name: Option<String>,
     notes: Option<String>,
     expires_in_days: Option<u32>,
+    conclusion: Option<String>,
+    /// An empty string takes the verdict back.
+    verdict: Option<String>,
 }
 
 async fn update(
@@ -633,18 +652,35 @@ async fn update(
     if let Some(notes) = &data.notes {
         validate_notes(notes)?;
     }
+    if let Some(conclusion) = &data.conclusion {
+        validate_notes(conclusion)?;
+    }
+    if let Some(verdict) = &data.verdict
+        && !matches!(
+            verdict.as_str(),
+            "" | "success" | "failure" | "inconclusive"
+        )
+    {
+        return Err(invalid("Unknown verdict."));
+    }
     let expires = data.expires_in_days.map(expiry).transpose()?;
     if expires.is_some() && experiment.status == ExperimentStatus::Deleted {
         return Err(refuse("The experiment no longer exists."));
     }
 
     sqlx::query(
-        "UPDATE server_experiments SET name = COALESCE($2, name), notes = COALESCE($3, notes)
+        "UPDATE server_experiments
+        SET name = COALESCE($2, name),
+            notes = COALESCE($3, notes),
+            conclusion = COALESCE($4, conclusion),
+            verdict = CASE WHEN $5::text IS NULL THEN verdict ELSE NULLIF($5, '') END
         WHERE uuid = $1",
     )
     .bind(uuid)
     .bind(name)
     .bind(data.notes.as_deref().map(str::trim))
+    .bind(data.conclusion.as_deref().map(str::trim))
+    .bind(data.verdict.as_deref())
     .execute(state.database.write())
     .await?;
 
@@ -663,7 +699,7 @@ async fn update(
     activity
         .log(
             "experiment:update",
-            json!({ "uuid": uuid, "name": name, "expires_in_days": data.expires_in_days }),
+            json!({ "uuid": uuid, "name": name, "expires_in_days": data.expires_in_days, "verdict": data.verdict }),
         )
         .await;
 
@@ -1001,6 +1037,201 @@ async fn approve(
             json!({ "uuid": uuid, "open_findings": open }),
         )
         .await;
+
+    respond(&state, uuid).await
+}
+
+/// The experiment and its server, when its files can be looked at.
+async fn find_comparable(
+    state: &State,
+    uuid: uuid::Uuid,
+) -> Result<(Experiment, Server), ApiResponse> {
+    let experiment = find(state, uuid).await?;
+    if !matches!(
+        experiment.status,
+        ExperimentStatus::Review | ExperimentStatus::Ready
+    ) {
+        return Err(refuse("The experiment cannot be compared right now."));
+    }
+    let server = find_server(state, &experiment).await?;
+
+    Ok((experiment, server))
+}
+
+async fn show_changes(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let experiment = find(&state, uuid).await?;
+    // Only the list is left of an experiment that no longer exists.
+    let comparison = match experiment.status {
+        ExperimentStatus::Deleted => experiment.changes.map(|changes| changes.0),
+        _ => {
+            let (experiment, server) = find_comparable(&state, uuid).await?;
+            Some(compare::compare(&state, &experiment, &server).await?)
+        }
+    };
+
+    ApiResponse::new_serialized(json!({ "comparison": comparison })).ok()
+}
+
+#[derive(Deserialize)]
+struct DiffQuery {
+    location: Location,
+    path: String,
+    against: Against,
+}
+
+async fn show_diff(
+    state: GetState,
+    Path(uuid): Path<uuid::Uuid>,
+    Query(query): Query<DiffQuery>,
+) -> ApiResponseResult {
+    let (experiment, server) = find_comparable(&state, uuid).await?;
+    let item = Item {
+        location: query.location,
+        path: query.path,
+    };
+    let (before, after) =
+        compare::versions(&state, &experiment, &server, &item, query.against).await?;
+
+    ApiResponse::new_serialized(json!({ "before": before, "after": after })).ok()
+}
+
+#[derive(Deserialize)]
+struct RevertRequest {
+    items: Vec<Item>,
+}
+
+async fn revert(
+    state: GetState,
+    activity: GetAdminActivityLogger,
+    Path(uuid): Path<uuid::Uuid>,
+    Payload(data): Payload<RevertRequest>,
+) -> ApiResponseResult {
+    let (experiment, server) = find_comparable(&state, uuid).await?;
+    if data.items.is_empty() {
+        return Err(invalid("Select what to revert."));
+    }
+
+    // Runs to its end even when the browser disconnects.
+    let items = data.items.clone();
+    let job = tokio::spawn({
+        let state = state.0.clone();
+        async move { compare::revert(&state, &experiment, &server, &items).await }
+    });
+    let failed = job.await??;
+    activity
+        .log(
+            "experiment:revert",
+            json!({ "uuid": uuid, "items": data.items, "failed": failed }),
+        )
+        .await;
+    if !failed.is_empty() {
+        return Err(refuse(format!(
+            "These could not be reverted: {}.",
+            failed.join(", ")
+        )));
+    }
+
+    ApiResponse::new_serialized(json!({})).ok()
+}
+
+async fn show_report(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiResponseResult {
+    let mut experiment = find(&state, uuid).await?;
+    let mut diffs = HashMap::new();
+    if matches!(
+        experiment.status,
+        ExperimentStatus::Review | ExperimentStatus::Ready
+    ) {
+        let server = find_server(&state, &experiment).await?;
+        let comparison = compare::compare(&state, &experiment, &server).await?;
+        diffs = compare::diffs(&state, &experiment, &server, &comparison.rows).await?;
+        experiment.changes = Some(sqlx::types::Json(comparison));
+    }
+    let results = TestResult::all(&state.database, uuid).await?;
+    let report = results::report(&experiment, &results, experiment.changes.as_deref(), &diffs);
+
+    ApiResponse::new_serialized(json!({ "report": report })).ok()
+}
+
+#[derive(Deserialize)]
+struct ResultRequest {
+    title: String,
+    outcome: Outcome,
+    #[serde(default)]
+    details: String,
+}
+
+fn validate_result(data: &ResultRequest) -> Result<(), ApiResponse> {
+    let length = data.title.trim().chars().count();
+    if length == 0 || length > MAX_TITLE_CHARS {
+        return Err(invalid(format!(
+            "Describe the test in 1 to {MAX_TITLE_CHARS} characters."
+        )));
+    }
+
+    validate_notes(&data.details)
+}
+
+async fn add_result(
+    state: GetState,
+    user: GetUser,
+    Path(uuid): Path<uuid::Uuid>,
+    Payload(data): Payload<ResultRequest>,
+) -> ApiResponseResult {
+    let experiment = find(&state, uuid).await?;
+    validate_result(&data)?;
+    if TestResult::all(&state.database, uuid).await?.len() >= MAX_RESULTS {
+        return Err(refuse(format!(
+            "An experiment can have at most {MAX_RESULTS} tests."
+        )));
+    }
+
+    TestResult::create(
+        &state.database,
+        experiment.uuid,
+        data.title.trim(),
+        data.outcome,
+        data.details.trim(),
+        &user.username,
+    )
+    .await?;
+
+    respond(&state, uuid).await
+}
+
+async fn update_result(
+    state: GetState,
+    Path((uuid, result)): Path<(uuid::Uuid, uuid::Uuid)>,
+    Payload(data): Payload<ResultRequest>,
+) -> ApiResponseResult {
+    validate_result(&data)?;
+    let updated = sqlx::query(
+        "UPDATE server_experiment_results SET title = $3, outcome = $4, details = $5
+        WHERE uuid = $2 AND experiment_uuid = $1",
+    )
+    .bind(uuid)
+    .bind(result)
+    .bind(data.title.trim())
+    .bind(data.outcome)
+    .bind(data.details.trim())
+    .execute(state.database.write())
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(refuse("The test no longer exists."));
+    }
+
+    respond(&state, uuid).await
+}
+
+async fn delete_result(
+    state: GetState,
+    Path((uuid, result)): Path<(uuid::Uuid, uuid::Uuid)>,
+) -> ApiResponseResult {
+    sqlx::query("DELETE FROM server_experiment_results WHERE uuid = $2 AND experiment_uuid = $1")
+        .bind(uuid)
+        .bind(result)
+        .execute(state.database.write())
+        .await?;
 
     respond(&state, uuid).await
 }
