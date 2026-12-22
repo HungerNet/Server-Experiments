@@ -1,5 +1,5 @@
 run: true
-version: '1.0-alpha.1'
+version: '1.0-alpha.2'
 description: |
   **New**
   - Compare an experiment with its copied state and with the original: configs, scripts, mods, plugins, datapacks, and startup settings
