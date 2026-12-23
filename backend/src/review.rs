@@ -3,10 +3,15 @@
 //! A scan never keeps a secret: findings only hold where a value is, and fixing one scans the file
 //! again to locate it.
 
+use crate::address;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, ops::Range, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{LazyLock, OnceLock},
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +53,59 @@ pub struct Finding {
     pub preview: String,
     pub suggestion: String,
     pub state: FindingState,
+    /// A keyed hash of the value, so that a decision only counts for the value it was made for.
+    /// Findings from before `1.0-alpha.5` do not have it.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+}
+
+impl Finding {
+    /// Whether this is the same value in the same place.
+    fn covers(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self
+                .fingerprint
+                .as_ref()
+                .is_none_or(|fingerprint| Some(fingerprint) == other.fingerprint.as_ref())
+    }
+}
+
+static FINGERPRINT_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+/// Without a key, short passwords could be guessed from their fingerprints.
+pub fn set_fingerprint_key(panel_key: &str) {
+    let _ = FINGERPRINT_KEY
+        .set(Sha256::digest(format!("server-experiments findings\0{panel_key}")).into());
+}
+
+fn fingerprint(value: &str) -> Option<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(FINGERPRINT_KEY.get()?);
+    hasher.update(value);
+
+    Some(hex::encode(&hasher.finalize()[..16]))
+}
+
+const NEW_SECRET_PREFIX: &str = "experiment-";
+
+/// A secret of its own for the experiment, for programs that do not start without one. The same
+/// value always gets the same one, so that a revert restores what the review wrote.
+fn new_secret(value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(FINGERPRINT_KEY.get().unwrap_or(&[0; 32]));
+    hasher.update("new secret\0");
+    hasher.update(value);
+
+    format!(
+        "{NEW_SECRET_PREFIX}{}",
+        hex::encode(&hasher.finalize()[..16])
+    )
+}
+
+fn is_new_secret(value: &str) -> bool {
+    value
+        .strip_prefix(NEW_SECRET_PREFIX)
+        .is_some_and(|rest| rest.len() == 32 && rest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// A port of the original server and the port that takes its place on the experiment.
@@ -95,10 +153,12 @@ static QUOTED_PAIR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""([^"\\]+)"\s*:\s*"((?:[^"\\]|\\.)*)""#).unwrap());
 static PORT_KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?:^|[-_. ])[Pp][Oo][Rr][Tt]$|[a-z]Port$").unwrap());
-static HOST_KEY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:host|hostname|address|addresses|endpoint|uri)$").unwrap());
-static HOST_VALUE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([A-Za-z0-9](?:[A-Za-z0-9.\-]*[A-Za-z0-9])?)(?::(\d{1,5}))?$").unwrap()
+static LIST_ITEM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*-\s+(.*)$").unwrap());
+static SECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*\[+([^\[\]]+)\]+\s*(?:#.*)?$").unwrap());
+/// Quoted text with the name in front of it, as in inline tables and XML attributes.
+static QUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?:([\w.\-]+)\s*[=:]\s*)?(?:"((?:[^"\\]|\\.)*)"|'([^']*)')"#).unwrap()
 });
 
 const SECRET_KEYS: [&str; 10] = [
@@ -113,12 +173,6 @@ const SECRET_KEYS: [&str; 10] = [
     "webhook",
     "credentials",
 ];
-
-fn is_local_host(host: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-
-    host == "localhost" || host == "0.0.0.0" || host.starts_with("127.")
-}
 
 fn is_placeholder(value: &str) -> bool {
     let value = value.trim();
@@ -190,8 +244,14 @@ fn is_secret(key: &str, value: &str) -> bool {
         .map(|c| c.to_ascii_lowercase())
         .collect();
 
+    // `forwarding-secret-file` names the file that has the secret.
+    let is_location = (normalized.ends_with("file") && !normalized.ends_with("profile"))
+        || normalized.ends_with("filename")
+        || normalized.ends_with("path");
+
     // Plain numbers are limits such as `max-tokens`, unless they are a password.
-    SECRET_KEYS.iter().any(|secret| normalized.contains(secret))
+    !is_location
+        && SECRET_KEYS.iter().any(|secret| normalized.contains(secret))
         && !is_placeholder(value)
         && (normalized.contains("passw") || value.parse::<f64>().is_err())
 }
@@ -249,24 +309,65 @@ fn classify(path: &str, key: &str, value: &str, ports: &[PortMapping]) -> Option
         }
     }
 
-    if HOST_KEY.is_match(key)
-        && let Some(captures) = HOST_VALUE.captures(value)
-    {
-        let host = &captures[1];
-        // A bare word is usually a setting such as `address: default`, not a host.
-        if (host.contains('.') || captures.get(2).is_some()) && !is_local_host(host) {
-            return Some(Classified {
-                kind: FindingKind::Endpoint,
-                preview: value.into(),
-                replacement: match captures.get(2) {
-                    Some(port) => format!("127.0.0.1:{}", port.as_str()),
-                    None => "127.0.0.1".into(),
-                },
-            });
-        }
+    None
+}
+
+/// Everything in one value that could reach production, with its place in the value.
+fn classify_all(
+    context: address::Context,
+    value: &str,
+    ports: &[PortMapping],
+) -> Vec<(Range<usize>, Classified)> {
+    if let Some(classified) = classify(context.path, context.key, value, ports) {
+        return vec![(0..value.len(), classified)];
     }
 
-    None
+    address::find(context, value)
+        .into_iter()
+        .map(|(range, address)| {
+            let kind = match address.has_credentials {
+                true => FindingKind::Secret,
+                false => FindingKind::Endpoint,
+            };
+            let classified = Classified {
+                kind,
+                preview: address.preview,
+                replacement: address.replacement,
+            };
+            (range, classified)
+        })
+        .collect()
+}
+
+/// The settings that a line is nested in, as far as the indentation and sections tell.
+#[derive(Default)]
+struct Parents {
+    section: String,
+    open: Vec<(usize, String)>,
+}
+
+impl Parents {
+    /// List items can be as far to the left as the name of their list.
+    fn of(&self, indentation: usize, is_item: bool) -> &str {
+        self.open
+            .iter()
+            .rev()
+            .find(|(open, _)| *open < indentation || (is_item && *open == indentation))
+            .map_or(&self.section, |(_, key)| key)
+    }
+
+    fn enter_section(&mut self, name: &str) {
+        let name = name.rsplit('.').next().unwrap_or(name);
+        self.section = name.trim().trim_matches(['"', '\'']).into();
+        self.open.clear();
+    }
+
+    fn add(&mut self, indentation: usize, key: &str, is_open: bool) {
+        self.open.retain(|(open, _)| *open < indentation);
+        if is_open {
+            self.open.push((indentation, key.into()));
+        }
+    }
 }
 
 fn finding_id(
@@ -293,6 +394,8 @@ fn is_comment(line: &str) -> bool {
 pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
     let mut matches: Vec<Match> = Vec::new();
 
+    let mut parents = Parents::default();
+
     let mut add = |range: Range<usize>, line: usize, key: &str, classified: Classified| {
         if matches
             .iter()
@@ -301,6 +404,7 @@ pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
             return;
         }
 
+        let fingerprint = fingerprint(&text[range.clone()]);
         matches.push(Match {
             range,
             replacement: classified.replacement.clone(),
@@ -314,12 +418,17 @@ pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
                 preview: classified.preview,
                 suggestion: classified.replacement,
                 state: FindingState::Open,
+                fingerprint,
             },
         });
     };
 
-    // Velocity keeps its forwarding secret as the only content of this file.
+    // Velocity keeps its forwarding secret as the only content of this file, and does not start
+    // when the file is empty.
     if path.rsplit('/').next() == Some("forwarding.secret") && !text.trim().is_empty() {
+        if is_new_secret(text.trim()) {
+            return matches;
+        }
         add(
             0..text.len(),
             1,
@@ -327,7 +436,7 @@ pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
             Classified {
                 kind: FindingKind::Secret,
                 preview: hidden(text.trim()),
-                replacement: String::new(),
+                replacement: new_secret(text.trim()),
             },
         );
         return matches;
@@ -382,30 +491,87 @@ pub fn scan_file(path: &str, text: &str, ports: &[PortMapping]) -> Vec<Match> {
             }
         }
 
-        if let Some(raw) = key_line.as_ref().and_then(|captures| captures.get(4)) {
-            let range = value_range(path, line, raw.range());
-            if let Some(classified) = classify(path, key, &line[range.clone()], ports) {
+        if let Some(captures) = SECTION.captures(line)
+            && path.ends_with(".toml")
+        {
+            parents.enter_section(&captures[1]);
+            continue;
+        }
+
+        let indentation = line.len() - line.trim_start().len();
+        let item = LIST_ITEM
+            .captures(line)
+            .and_then(|captures| captures.get(1));
+        let parent = parents.of(indentation, item.is_some()).to_string();
+        // Parts of the line that were already looked at with a better idea of their name.
+        let mut seen: Vec<Range<usize>> = Vec::new();
+        let mut look_at = |range: Range<usize>, key: &str| {
+            if seen
+                .iter()
+                .any(|seen| range.start < seen.end && seen.start < range.end)
+            {
+                return;
+            }
+
+            let context = address::Context {
+                path,
+                key,
+                parent: &parent,
+            };
+            let label = if key.is_empty() { &parent } else { key };
+            let value = &line[range.clone()];
+            for (found, classified) in classify_all(context, value, ports) {
                 add(
-                    start + range.start..start + range.end,
+                    start + range.start + found.start..start + range.start + found.end,
                     number,
-                    key,
+                    label,
                     classified,
+                );
+            }
+            // Lists and tables hold more values, which are looked at one by one.
+            if !value.starts_with(['[', '{']) {
+                seen.push(range);
+            }
+        };
+
+        // `- db.example.net:3306` is one value, although it looks like a name and a number.
+        if let Some(item) = item {
+            let range = value_range(path, line, item.range());
+            let context = address::Context {
+                path,
+                key: "",
+                parent: &parent,
+            };
+            if !address::find(context, &line[range.clone()]).is_empty() {
+                look_at(range, "");
+            }
+        }
+        if let Some(raw) = key_line.as_ref().and_then(|captures| captures.get(4)) {
+            look_at(value_range(path, line, raw.range()), key);
+        }
+        for captures in QUOTED_PAIR.captures_iter(line) {
+            if let (Some(key), Some(value)) = (captures.get(1), captures.get(2)) {
+                look_at(value.range(), key.as_str());
+            }
+        }
+        for captures in QUOTED_VALUE.captures_iter(line) {
+            let (Some(all), Some(value)) = (captures.get(0), captures.get(2).or(captures.get(3)))
+            else {
+                continue;
+            };
+            // Quoted names are not values.
+            if !line[all.end()..].trim_start().starts_with([':', '=']) {
+                look_at(
+                    value.range(),
+                    captures.get(1).map_or("", |key| key.as_str()),
                 );
             }
         }
 
-        for captures in QUOTED_PAIR.captures_iter(line) {
-            let (Some(key), Some(value)) = (captures.get(1), captures.get(2)) else {
-                continue;
-            };
-            if let Some(classified) = classify(path, key.as_str(), value.as_str(), ports) {
-                add(
-                    start + value.start()..start + value.end(),
-                    number,
-                    key.as_str(),
-                    classified,
-                );
-            }
+        if let Some(raw) = key_line.as_ref().and_then(|captures| captures.get(4)) {
+            let value = raw.as_str().trim();
+            let is_open = value.is_empty() || value.starts_with('#') || value.ends_with(['[', '{']);
+            parents.add(indentation, key, is_open);
         }
     }
 
@@ -517,16 +683,43 @@ pub fn reviewed_text(
     };
     let ids: Vec<String> = matches
         .iter()
-        .map(|found| &found.finding.id)
-        .filter(|id| {
+        .map(|found| &found.finding)
+        .filter(|found| {
             !findings
                 .iter()
-                .any(|finding| finding.id == **id && finding.state != FindingState::Fixed)
+                .any(|finding| finding.covers(found) && finding.state != FindingState::Fixed)
         })
-        .cloned()
+        .map(|found| found.id.clone())
         .collect();
 
     apply_fixes(copied, &matches, &ids).0
+}
+
+/// The addresses in a startup variable as one finding.
+fn classify_list(name: &str, value: &str) -> Option<Classified> {
+    let context = address::Context {
+        path: "",
+        key: name,
+        parent: "",
+    };
+    let mut found = classify_all(context, value, &[]);
+    let mut result = value.to_string();
+    let mut previews = Vec::new();
+    for (range, classified) in found.iter().rev() {
+        result.replace_range(range.clone(), &classified.replacement);
+        previews.insert(0, classified.preview.as_str());
+    }
+    let preview = previews.join(", ");
+    let kind = found
+        .iter()
+        .map(|(_, classified)| classified.kind)
+        .find(|kind| *kind == FindingKind::Secret);
+
+    found.pop().map(|(_, last)| Classified {
+        kind: kind.unwrap_or(last.kind),
+        preview,
+        replacement: result,
+    })
 }
 
 /// Startup variables hold a bare value, so the whole value is replaced.
@@ -545,7 +738,8 @@ pub fn scan_variable(name: &str, value: &str, ports: &[PortMapping]) -> Option<M
         preview,
         replacement: String::new(),
     })
-    .or_else(|| classify("", name, value, ports))?;
+    .or_else(|| classify("", name, value, ports))
+    .or_else(|| classify_list(name, value))?;
 
     Some(Match {
         range: 0..value.len(),
@@ -560,6 +754,7 @@ pub fn scan_variable(name: &str, value: &str, ports: &[PortMapping]) -> Option<M
             preview: classified.preview,
             suggestion: classified.replacement,
             state: FindingState::Open,
+            fingerprint: fingerprint(value),
         },
     })
 }
@@ -602,7 +797,7 @@ pub fn merge_findings(previous: &[Finding], scanned: Vec<Finding>) -> Vec<Findin
             return finding;
         };
         match old.state {
-            FindingState::Kept => finding.state = FindingState::Kept,
+            FindingState::Kept if old.covers(&finding) => finding.state = FindingState::Kept,
             // Two ports can trade places, which makes the new one look like an original again.
             FindingState::Fixed if old.suggestion == finding.preview => return old.clone(),
             _ => {}
@@ -628,6 +823,13 @@ mod tests {
             to: 25601,
         },
     ];
+
+    fn values(path: &str, text: &str) -> Vec<String> {
+        scan_file(path, text, &PORTS)
+            .iter()
+            .map(|found| text[found.range.clone()].to_string())
+            .collect()
+    }
 
     fn fix_all(path: &str, text: &str) -> (String, Vec<FindingKind>) {
         let matches = scan_file(path, text, &PORTS);
@@ -758,7 +960,10 @@ mod tests {
     #[test]
     fn velocity_secret_and_variables_are_found() {
         let (fixed, kinds) = fix_all("forwarding.secret", "AbCdEf123456");
-        assert_eq!((fixed.as_str(), kinds.len()), ("", 1));
+        assert_eq!(kinds, [FindingKind::Secret]);
+        assert!(is_new_secret(&fixed));
+        assert!(values("forwarding.secret", &fixed).is_empty());
+        assert_ne!(new_secret("a"), new_secret("b"));
 
         assert_eq!(
             scan_variable("DB_PASSWORD", "hunter2", &PORTS)
@@ -774,6 +979,116 @@ mod tests {
             "25600"
         );
         assert!(scan_variable("MINECRAFT_VERSION", "1.21.1", &PORTS).is_none());
+    }
+
+    #[test]
+    fn velocity_is_cut_off_but_still_starts() {
+        let text = "bind = \"0.0.0.0:25577\"\nforwarding-secret-file = \"forwarding.secret\"\n[servers]\nlobby = \"lobby.hunger:25565\"\nsurvival = \"10.0.0.5:25565\"\ncreative = \"creative.zone\"\ntest = \"127.0.0.1:30066\"\ntry = [\"lobby\"]\n[forced-hosts]\n\"play.example.net\" = [\"lobby\"]\n[advanced]\nname = \"creative.zone\"\n";
+        let (fixed, kinds) = fix_all("velocity.toml", text);
+
+        assert_eq!(kinds, [FindingKind::Endpoint; 3]);
+        assert_eq!(
+            fixed,
+            text.replace("lobby.hunger:25565", "127.0.0.1:25565")
+                .replace("10.0.0.5:25565", "127.0.0.1:25565")
+                .replacen("creative.zone", "127.0.0.1", 1)
+        );
+    }
+
+    #[test]
+    fn addresses_are_found_in_every_format() {
+        for (path, text, expected) in [
+            (
+                "a.yml",
+                "redis:\n  nodes:\n  - 10.0.0.5:6379\n  - \"db.example.net\" # main\n  - 'x'\n  - 2001:db8::5\n",
+                vec!["10.0.0.5:6379", "db.example.net", "2001:db8::5"],
+            ),
+            (
+                "a.yml",
+                "servers:\n  lobby:\n    address: lobby:25565\n    motd: a.zone\n  hub: hub.zone\nlist: [a.example.net, b.example.net:80]\n- db.example.net:3306\n",
+                vec![
+                    "lobby:25565",
+                    "hub.zone",
+                    "a.example.net",
+                    "b.example.net:80",
+                    "db.example.net:3306",
+                ],
+            ),
+            (
+                "a.json",
+                "{\n  \"hosts\": [\n    \"node.zone\",\n    \"10.0.0.5\"\n  ],\n  \"a.example.net\": 1,\n  \"x\": [\"c.example.net\", \"d\"]\n}",
+                vec!["node.zone", "10.0.0.5", "c.example.net"],
+            ),
+            (
+                "a.toml",
+                "redis = { host = \"db.zone\", password = \"abc\" }\nversion = \"1.2.3.4\"\nurl = \"https://api.example.net/x\"\n",
+                vec!["db.zone", "abc", "https://api.example.net/x"],
+            ),
+            (
+                "a.xml",
+                "<remote host=\"db.zone\" port='1'/>",
+                vec!["db.zone"],
+            ),
+            (
+                "a.properties",
+                "seeds=10.0.0.5,10.0.0.6\nserver.port:25570\n",
+                vec!["10.0.0.5", "10.0.0.6"],
+            ),
+            ("banned-ips.json", "[{\"ip\": \"10.0.0.5\"}]", vec![]),
+        ] {
+            assert_eq!(values(path, text), expected, "{text}");
+        }
+
+        let list = scan_variable("NODES", "a.example.net:1,localhost:2", &PORTS).unwrap();
+        assert_eq!(list.finding.preview, "a.example.net:1");
+        assert_eq!(list.replacement, "127.0.0.1:1,localhost:2");
+    }
+
+    #[test]
+    fn locations_of_secrets_are_no_secrets() {
+        let text =
+            "forwarding-secret-file: forwarding.secret\ntokenPath: a/b\npassword-filename: c\n";
+        assert!(values("a.yml", text).is_empty());
+        assert!(secret_ranges("a.yml", text).is_empty());
+        assert_eq!(values("a.yml", "secret-profile: abc\n"), ["abc"]);
+    }
+
+    #[test]
+    fn decisions_only_count_for_their_value() {
+        set_fingerprint_key("test");
+        let scan = |text: &str| -> Vec<Finding> {
+            scan_file("a.yml", text, &PORTS)
+                .into_iter()
+                .map(|found| found.finding)
+                .collect()
+        };
+        let restore = |text: &str, findings: &[Finding]| {
+            reviewed_text(FindingLocation::File, "a.yml", text, &PORTS, findings)
+        };
+        let (old, new) = ("token: abcdefgh\n", "token: ijklmnop\n");
+        let mut kept = scan(old);
+        kept[0].state = FindingState::Kept;
+        assert!(!serde_json::to_string(&kept).unwrap().contains("abcdefgh"));
+
+        assert_eq!(
+            merge_findings(&kept, scan(old))[0].state,
+            FindingState::Kept
+        );
+        assert_eq!(
+            merge_findings(&kept, scan(new))[0].state,
+            FindingState::Open
+        );
+        assert_eq!(restore(old, &kept), old);
+        assert_eq!(restore(new, &kept), "token: \"\"\n");
+
+        // Older findings take over the current value.
+        kept[0].fingerprint = None;
+        let merged = merge_findings(&kept, scan(new));
+        assert_eq!(merged[0].state, FindingState::Kept);
+        assert_eq!(
+            merge_findings(&merged, scan(old))[0].state,
+            FindingState::Open
+        );
     }
 
     #[test]

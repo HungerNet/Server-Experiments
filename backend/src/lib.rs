@@ -7,6 +7,7 @@ use shared::{
 };
 use std::sync::Arc;
 
+mod address;
 mod apply;
 mod compare;
 mod console;
@@ -33,9 +34,10 @@ pub struct ExtensionStruct;
 impl Extension for ExtensionStruct {
     async fn initialize_router(
         &mut self,
-        _state: State,
+        state: State,
         builder: ExtensionRouteBuilder,
     ) -> ExtensionRouteBuilder {
+        review::set_fingerprint_key(&state.env.app_encryption_key);
         builder.add_admin_api_router(|router| {
             router.nest(&format!("/extensions/{PACKAGE_NAME}"), routes::router())
         })
@@ -43,9 +45,10 @@ impl Extension for ExtensionStruct {
 
     async fn initialize_background_tasks(
         &mut self,
-        _state: State,
+        state: State,
         builder: shared::extensions::background_tasks::BackgroundTaskBuilder,
     ) -> shared::extensions::background_tasks::BackgroundTaskBuilder {
+        review::set_fingerprint_key(&state.env.app_encryption_key);
         builder
             .add_task("server_experiments_sweep", |state| async move {
                 jobs::sweep_forever(state).await
@@ -65,7 +68,7 @@ pub fn list() -> Vec<ConstructedExtension> {
         metadata_toml: MetadataToml {
             package_name: PACKAGE_NAME.into(),
             name: "Server Experiments".into(),
-            panel_version: semver::VersionReq::parse(">=1.2.11")
+            panel_version: semver::VersionReq::parse(">=1.2.11, <1.3.0")
                 .expect("the panel version requirement is valid"),
             license_text: None,
         },

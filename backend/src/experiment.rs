@@ -176,7 +176,7 @@ impl Experiment {
         .bind(search)
         .bind(ended)
         .bind(per_page)
-        .bind((page - 1) * per_page)
+        .bind((page - 1).saturating_mul(per_page))
         .fetch_all(database.read())
         .await?;
 

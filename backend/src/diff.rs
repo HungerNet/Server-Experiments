@@ -1,19 +1,25 @@
 //! Readable differences between two texts, without the secrets in them.
 
 use crate::review::secret_ranges;
-use std::{collections::HashMap, fmt::Write, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    ops::Range,
+};
 
 const CONTEXT: usize = 3;
 /// Largest table that is used to match lines, larger differences are shown as one replacement.
 const MAX_CELLS: usize = 4_000_000;
 /// Shorter secrets are only hidden where they were found, because they also appear inside words.
 const MIN_REPEATED_SECRET: usize = 6;
+/// New ranges that are collected before they are merged.
+const MERGE_EVERY: usize = 10_000;
 
 /// Hides the secrets of two versions of a file. Each distinct secret gets its own number, so a
 /// changed secret still shows up as a change.
 pub fn mask(path: &str, before: &str, after: &str) -> (String, String) {
     let ranges = [before, after].map(|text| secret_ranges(path, text));
-    let secrets: Vec<&str> = [before, after]
+    let secrets: HashSet<&str> = [before, after]
         .iter()
         .zip(&ranges)
         .flat_map(|(text, ranges)| ranges.iter().map(|range| &text[range.clone()]))
@@ -27,29 +33,41 @@ pub fn mask(path: &str, before: &str, after: &str) -> (String, String) {
     (before, after)
 }
 
+/// Joins ranges that overlap.
+fn merge(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|range| (range.start, range.end));
+    ranges.dedup_by(|next, last| {
+        let overlaps = next.start < last.end;
+        if overlaps {
+            last.end = last.end.max(next.end);
+        }
+        overlaps
+    });
+
+    ranges
+}
+
 fn hide(
     text: &str,
     mut ranges: Vec<Range<usize>>,
-    secrets: &[&str],
+    secrets: &HashSet<&str>,
     numbers: &mut HashMap<String, usize>,
 ) -> String {
+    let mut limit = MERGE_EVERY;
     for secret in secrets {
         if secret.len() >= MIN_REPEATED_SECRET {
             ranges.extend(
                 text.match_indices(secret)
                     .map(|(start, found)| start..start + found.len()),
             );
+            // Merged ranges never overlap, so their number is limited by the text.
+            if ranges.len() > limit {
+                ranges = merge(ranges);
+                limit = ranges.len() * 2 + MERGE_EVERY;
+            }
         }
     }
-    ranges.sort_by_key(|range| (range.start, range.end));
-
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start < last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
+    let merged = merge(ranges);
 
     let mut result = String::with_capacity(text.len());
     let mut position = 0;
@@ -179,7 +197,7 @@ pub fn hunks(before: &[&str], after: &[&str]) -> Vec<Hunk> {
 /// is part of a secret, for example in the middle of a private key.
 pub struct Masker {
     path: String,
-    secrets: Vec<String>,
+    secrets: HashSet<String>,
     numbers: HashMap<String, usize>,
 }
 
@@ -202,7 +220,7 @@ impl Masker {
     }
 
     pub fn mask(&mut self, text: &str) -> String {
-        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        let secrets: HashSet<&str> = self.secrets.iter().map(String::as_str).collect();
 
         hide(
             text,
@@ -284,6 +302,25 @@ pub fn unified(before: &str, after: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_secrets_stay_cheap() {
+        // Collecting every occurrence once per occurrence would take over a gigabyte here.
+        let text = "password=hunter2hunter2\n".repeat(10_000);
+        let started = std::time::Instant::now();
+        let (masked, _) = mask("a.log", &text, "");
+
+        assert_eq!(masked, "password=[secret 1]\n".repeat(10_000));
+        assert!(started.elapsed().as_secs() < 20);
+    }
+
+    #[test]
+    fn overlapping_ranges_are_joined() {
+        assert_eq!(
+            merge(vec![5..9, 0..3, 2..4, 4..5, 6..7, 0..1]),
+            [0..4, 4..5, 5..9]
+        );
+    }
 
     #[test]
     fn unified_diffs_have_correct_positions() {

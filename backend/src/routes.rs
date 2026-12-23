@@ -97,7 +97,8 @@ async fn require_superuser(
     request: Request,
     next: Next,
 ) -> Response {
-    if !permissions.is_unrestricted_admin() {
+    // Later panel versions let API keys pass the first check.
+    if !permissions.is_unrestricted_admin() || !permissions.scope().is_session() {
         return ApiResponse::error("only superusers signed in to the panel can use experiments")
             .with_status(StatusCode::FORBIDDEN)
             .into_response();

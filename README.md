@@ -8,7 +8,7 @@ This extension lets superusers create isolated copies of existing servers, so th
 - Offers the options of the panel's own form for new servers, filled in from the original: owner, egg, image, startup command, variables, limits, allocations, and more.
 - Lets you choose what to copy. A world can be copied, left out, or reduced to its seed and settings so that it generates new chunks.
 - Checks disk space, free ports, and the state of the original before anything is copied, and stops if the original is started during the copy, unless you allowed copying it while it runs.
-- Checks the copied configs for things that could still reach production: Discord webhooks and bot tokens, external databases, proxy secrets, passwords, remote addresses, and ports of the original. The experiment stays suspended until a superuser has reviewed the list.
+- Checks the copied configs for things that could still reach production: Discord webhooks and bot tokens, external databases, proxy secrets, passwords, addresses of other machines, and ports of the original. The experiment stays suspended until a superuser has reviewed the list.
 - Compares the experiment with the moment it was copied and with the original as it is now: configs, scripts, mods, plugins, datapacks, and startup settings. Text files are shown side by side, with secrets replaced by numbers.
 - Reverts single items or all of them. Values that the review replaced stay replaced, so a revert never brings back a tie to production.
 - Tests Minecraft servers automatically: starts the experiment, measures the startup, loads chosen chunks, watches it, and collects the problems in its log.
@@ -46,6 +46,13 @@ Databases, schedules, mounts, and subusers are never copied. These limits are wo
 - **Disk space.** Nodes only report the space of their main disk. If servers are stored on another disk, check its space yourself and confirm it when creating the experiment.
 - **Backups.** Wings cannot restore a backup to a suspended server, so the experiment is briefly not suspended during a restore. It is not started, and it is locked again afterwards.
 - **Other administrators.** An experiment is a regular server. Administrators who may manage all servers can also open it through the panel's own pages, and unsuspend it there. The extension suspends it again if it has not been reviewed.
+
+## Reviewing configs
+
+- **Addresses.** Every value that looks like the address of another machine is listed, whatever its setting is called: IP addresses, hosts, URLs, and lists of them, such as the `[servers]` of Velocity. Names without a port are only recognized by a common ending such as `.net`, or by a setting such as `host`. Links to well-known public services such as Modrinth and GitHub are not listed.
+- **Replacing.** Addresses are replaced with the experiment itself (`127.0.0.1`), and secrets with nothing. Velocity does not start without a forwarding secret, so `forwarding.secret` gets a new one.
+- **Keeping.** A value that you keep is only kept as long as it stays the same. If it changes, the next scan asks again.
+- **Older experiments.** Scan experiments from before `1.0-alpha.5` again, because more addresses are recognized now. Until then, those addresses can show up as changes.
 
 ## Comparing and reverting
 
@@ -109,6 +116,12 @@ The extension's card on the admin extensions page has the number of experiments 
 
 ## Package and install
 
-The repository root is the extension archive root. Package `Metadata.toml`, `LICENSE`, `backend/`, `frontend/`, and `migrations/` into a `.c7s.zip` archive with those paths at the archive root, then install it through the Calagopus extension manager. The target panel must satisfy the version requirement in `Metadata.toml` and support extension management.
+The repository root is the extension archive root. Package `Metadata.toml`, `LICENSE`, `backend/`, `frontend/`, and `migrations/` into a `.c7s.zip` archive with those paths at the archive root, then install it through the Calagopus extension manager. The target panel must satisfy the version requirement in `Metadata.toml` and support extension management. Panel 1.3.0 and newer are excluded until the extension has been tested with them.
 
-On pushes to `main`, the GitHub Actions release workflow reads `version.yaml`. With `run: true` it increments the version, builds the archive with the matching backend crate version, commits the new `version.yaml`, and attaches the `.c7s.zip` package to the GitHub release. With `run: false` it does nothing.
+On pushes to `main`, the GitHub Actions release workflow reads `version.yaml`. With `run: true` it increments the version, builds the archive with the matching backend crate version, commits the new `version.yaml`, and attaches the `.c7s.zip` package to the GitHub release. With `run: false` it does nothing. Releases wait for each other, and nothing is released unless the checks pass.
+
+## Development
+
+The check workflow runs on every push and pull request. It adds the extension to a checkout of the oldest supported panel version, and then checks the formatting, runs clippy and the tests, checks the types, and builds the frontend.
+
+Never rename or edit a migration that was released, because the panel would run it again or miss the change. New migrations have to sort after the existing ones. The last one is dated `20261225060000`, so use a later date even if that day has not come yet.
