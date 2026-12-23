@@ -5,22 +5,27 @@ on:
     branches:
       - main
 
+# Releases wait for each other, so that two pushes never get the same version.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  check:
+    uses: ./.github/workflows/check.yml
+
   release:
-    runs-on: ubuntu-latest
+    needs: check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Install yq
-        run: |
-          curl -sL https://github.com/mikefarah/yq/releases/latest/download/yq_linux_amd64 \
-            -o /usr/local/bin/yq
-          chmod +x /usr/local/bin/yq
 
       - name: Read release setting
         run: |
@@ -29,7 +34,9 @@ jobs:
       - name: Bump build version
         if: ${{ env.RUN == 'true' }}
         run: |
-          CURRENT_VERSION="$(yq -r '.version' version.yaml)"
+          # An earlier release can have bumped the version after this commit was pushed.
+          git fetch --depth=1 origin "$GITHUB_REF_NAME"
+          CURRENT_VERSION="$(git show FETCH_HEAD:version.yaml | yq -r '.version')"
           if [[ "$CURRENT_VERSION" =~ ^(.*\.)([0-9]+)$ ]]; then
             VERSION="${BASH_REMATCH[1]}$((10#${BASH_REMATCH[2]} + 1))"
           else
@@ -55,7 +62,7 @@ jobs:
 
       - name: Install TOML writer
         if: ${{ env.RUN == 'true' }}
-        run: python -m pip install --disable-pip-version-check tomli-w
+        run: python -m pip install --disable-pip-version-check tomli-w==1.2.0
 
       - name: Build Calagopus extension archive
         if: ${{ env.RUN == 'true' }}
@@ -131,6 +138,7 @@ jobs:
             raise SystemExit(f"Extension archive is missing required paths: {sorted(missing)}")
 
           print(f"Created {archive_path} with Cargo version {cargo_version}.")
+          PY
 
       - name: Commit version bump
         if: ${{ env.RUN == 'true' }}
@@ -139,15 +147,29 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add version.yaml
           git commit -m "chore: bump version to $VERSION"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
-          echo "RELEASE_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          RELEASE_COMMIT="$(git rev-parse HEAD)"
+
+          # Newer commits can have been pushed in the meantime. The release keeps pointing to the
+          # commit it was built from, and only the version is carried over to the branch.
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              git push origin "$RELEASE_COMMIT:refs/tags/$VERSION"
+              exit 0
+            fi
+            git fetch --depth=1 origin "$GITHUB_REF_NAME"
+            git checkout --force --detach FETCH_HEAD
+            VERSION="$VERSION" yq -i '.version = strenv(VERSION)' version.yaml
+            git add version.yaml
+            git commit -m "chore: bump version to $VERSION"
+          done
+          echo "::error::The version could not be pushed to $GITHUB_REF_NAME."
+          exit 1
 
       - name: Create GitHub Release
         if: ${{ env.RUN == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.VERSION }}
-          target_commitish: ${{ env.RELEASE_COMMIT }}
           name: ${{ env.VERSION }}
           body: ${{ env.DESC }}
           files: |

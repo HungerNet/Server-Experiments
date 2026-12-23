@@ -1,0 +1,109 @@
+name: Check
+
+on:
+  push:
+    branches-ignore:
+      - main
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # The oldest panel version that Metadata.toml allows.
+  PANEL_REF: release-1.2.11
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SQLX_OFFLINE: 'true'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      EXTENSION: dev_hungernet_serverexperiments
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: extension
+
+      - name: Checkout panel
+        uses: actions/checkout@v4
+        with:
+          repository: calagopus/panel
+          ref: ${{ env.PANEL_REF }}
+          path: panel
+
+      - name: Install Rust
+        run: |
+          version="$(yq -p toml '.workspace.package.rust-version' panel/Cargo.toml)"
+          rustup toolchain install "$version" --profile minimal --component clippy,rustfmt
+          rustup default "$version"
+
+      - name: Add the extension to the panel
+        run: |
+          extension/.github/scripts/add-to-panel.sh panel
+          mkdir -p panel/frontend/dist/translations
+          echo dummy > panel/frontend/dist/index.html
+          echo '{}' > panel/frontend/dist/translations/en.json
+
+      - name: Check formatting
+        run: rustfmt --edition 2024 --check extension/backend/src/lib.rs
+
+      - name: Run clippy
+        working-directory: panel
+        run: cargo clippy -p "$EXTENSION" --no-deps -- -D warnings
+
+      - name: Run tests
+        working-directory: panel
+        run: cargo test -p "$EXTENSION" --lib
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      EXTENSION: extensions/dev_hungernet_serverexperiments
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: extension
+
+      - name: Checkout panel
+        uses: actions/checkout@v4
+        with:
+          repository: calagopus/panel
+          ref: ${{ env.PANEL_REF }}
+          path: panel
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Add the extension to the panel
+        run: extension/.github/scripts/add-to-panel.sh panel
+
+      - name: Install dependencies
+        working-directory: panel/frontend
+        run: |
+          npm install --global pnpm@11
+          # The extension is not in the panel's lockfile.
+          pnpm install --no-frozen-lockfile
+
+      - name: Check types
+        working-directory: panel/frontend
+        run: pnpm exec tsc
+
+      - name: Lint
+        working-directory: panel/frontend
+        run: |
+          pnpm exec oxlint "$EXTENSION"
+          pnpm exec oxfmt --check "$EXTENSION/src"
+
+      - name: Build
+        working-directory: panel/frontend
+        run: pnpm build
