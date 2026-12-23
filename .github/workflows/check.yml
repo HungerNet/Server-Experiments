@@ -16,8 +16,13 @@ env:
 
 jobs:
   backend:
+    name: backend (${{ matrix.command }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        command: [clippy, test]
     env:
       SQLX_OFFLINE: 'true'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -49,14 +54,24 @@ jobs:
           echo dummy > panel/frontend/dist/index.html
           echo '{}' > panel/frontend/dist/translations/en.json
 
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            panel/target
+          key: ${{ matrix.command }}-${{ env.PANEL_REF }}-${{ hashFiles('extension/backend/Cargo.toml') }}
+
       - name: Check formatting
         run: rustfmt --edition 2024 --check extension/backend/src/lib.rs
 
       - name: Run clippy
+        if: matrix.command == 'clippy'
         working-directory: panel
         run: cargo clippy -p "$EXTENSION" --no-deps -- -D warnings
 
       - name: Run tests
+        if: matrix.command == 'test'
         working-directory: panel
         run: cargo test -p "$EXTENSION" --lib
 
