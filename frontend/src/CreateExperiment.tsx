@@ -3,31 +3,36 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router';
 import type { AdminServer } from '@/lib/schemas/admin/servers.ts';
+import getServer from '@/api/admin/servers/getServer.ts';
 import getServers from '@/api/admin/servers/getServers.ts';
+import getServerVariables from '@/api/admin/servers/variables/getServerVariables.ts';
 import { httpErrorToHuman } from '@/api/axios.ts';
 import Button from '@/elements/buttons/Button.tsx';
 import AdminContentContainer from '@/elements/containers/AdminContentContainer.tsx';
 import Table, { TableData, TableRow } from '@/elements/data-display/Table.tsx';
 import TitleCard from '@/elements/data-display/TitleCard.tsx';
 import Alert from '@/elements/feedback/Alert.tsx';
+import Spinner from '@/elements/feedback/Spinner.tsx';
+import { AdvancedModeToggle } from '@/elements/form-engine/index.ts';
 import Checkbox from '@/elements/input/Checkbox.tsx';
 import NumberInput from '@/elements/input/NumberInput.tsx';
 import Select from '@/elements/input/Select.tsx';
 import ServerSelect from '@/elements/input/ServerSelect.tsx';
-import SizeInput from '@/elements/input/SizeInput.tsx';
 import TextArea from '@/elements/input/TextArea.tsx';
-import TextInput from '@/elements/input/TextInput.tsx';
 import Group from '@/elements/layout/Group.tsx';
 import SegmentedControl from '@/elements/layout/SegmentedControl.tsx';
 import Stack from '@/elements/layout/Stack.tsx';
 import ResourceView from '@/elements/ResourceView.tsx';
+import Code from '@/elements/typography/Code.tsx';
 import Text from '@/elements/typography/Text.tsx';
 import { bytesToString } from '@/lib/format/size.ts';
 import { formatDateTime } from '@/lib/format/time.ts';
 import { queryKeys } from '@/lib/queryKeys.ts';
 import { usePollingResource } from '@/plugins/resource/usePollingResource.ts';
+import { useResource } from '@/plugins/resource/useResource.ts';
 import { useToast } from '@/providers/ToastProvider.tsx';
 import { createExperiment, experimentsKey, getSource, type SourceDetails, type SourceEntry } from './api.ts';
+import ServerOptions, { useServerOptions } from './ServerOptions.tsx';
 
 const MIB = 1024 * 1024;
 
@@ -40,30 +45,31 @@ function selectByDefault(entry: SourceEntry): Selection {
   return skippedByDefault.includes(entry.name.toLowerCase()) ? 'skip' : 'copy';
 }
 
-function CreateForm({ details }: { details: SourceDetails }) {
+type Original = [AdminServer, Awaited<ReturnType<typeof getServerVariables>>];
+
+function CreateForm({ details, original }: { details: SourceDetails; original: Original }) {
   const { source, nodes, settings } = details;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { addToast } = useToast();
 
-  const canCopyFiles = source.state === 'offline';
+  const isRunning = source.state !== 'offline';
   const usableNodes = nodes.filter((node) => !node.maintenance && node.free_allocations >= source.allocations);
   const defaultNode = usableNodes.find((node) => node.uuid !== source.node_uuid) ?? usableNodes[0];
 
-  const [name, setName] = useState(`${source.name} experiment`.slice(0, 100));
   const [notes, setNotes] = useState('');
-  const [method, setMethod] = useState<'files' | 'backup'>(canCopyFiles ? 'files' : 'backup');
+  const [method, setMethod] = useState<'files' | 'backup'>(isRunning && source.backups.length ? 'backup' : 'files');
+  const [allowRunning, setAllowRunning] = useState(false);
   const [backupUuid, setBackupUuid] = useState<string | null>(null);
   const [selection, setSelection] = useState<Record<string, Selection>>(() =>
     Object.fromEntries(source.entries.map((entry) => [entry.name, selectByDefault(entry)])),
   );
   const [nodeUuid, setNodeUuid] = useState<string | null>(defaultNode?.uuid ?? null);
-  const [memory, setMemory] = useState(source.limits.memory || 4096);
-  const [cpu, setCpu] = useState(source.limits.cpu || 200);
-  const [disk, setDisk] = useState(Math.max(source.limits.disk, Math.ceil((source.size * 1.25) / MIB), 1024));
   const [days, setDays] = useState(settings.default_expiry_days);
   const [ignoreDiskSpace, setIgnoreDiskSpace] = useState(false);
   const [saving, setSaving] = useState(false);
+  const options = useServerOptions(...original, source, nodeUuid);
+  const { disk } = options.values.limits;
 
   const backup = method === 'backup' ? source.backups.find((backup) => backup.uuid === backupUuid) : undefined;
   const node = nodes.find((node) => node.uuid === nodeUuid);
@@ -78,16 +84,16 @@ function CreateForm({ details }: { details: SourceDetails }) {
   const free = node?.disk ? node.disk.total - node.disk.used : 0;
   const reserve = node?.disk ? (node.disk.total * settings.disk_reserve_percent) / 100 : 0;
   const isSpaceShort = !!node?.disk && free < required + reserve;
-  const isDiskLimitShort = disk * MIB < required;
+  const isDiskLimitShort = disk > 0 && disk * MIB < required;
+  const isPortShort = !options.isPicking && !!node && node.free_allocations < source.allocations;
   const needsSpaceCheck = isSpaceShort || !source.is_measured;
 
   const canCreate =
     !source.problem &&
-    !!name.trim() &&
+    options.isValid &&
     !!node?.disk &&
-    (method === 'files' ? canCopyFiles : !!backup && !isBackupElsewhere) &&
-    memory > 0 &&
-    cpu > 0 &&
+    !isPortShort &&
+    (method === 'files' ? !isRunning || allowRunning : !!backup && !isBackupElsewhere) &&
     !isDiskLimitShort &&
     (!needsSpaceCheck || ignoreDiskSpace);
 
@@ -106,13 +112,15 @@ function CreateForm({ details }: { details: SourceDetails }) {
     setSaving(true);
     createExperiment({
       source_server: source.uuid,
-      name: name.trim(),
+      name: options.values.name.trim(),
       notes,
       node_uuid: node.uuid,
-      source: backup ? { type: 'backup', uuid: backup.uuid } : { type: 'files' },
+      source: backup
+        ? { type: 'backup', uuid: backup.uuid }
+        : { type: 'files', allow_running: isRunning && allowRunning },
       skip: pick('skip'),
       fresh_worlds: pick('fresh'),
-      limits: { memory, cpu, disk },
+      server: options.build(),
       expires_in_days: days,
       ignore_disk_space: needsSpaceCheck && ignoreDiskSpace,
     })
@@ -146,10 +154,21 @@ function CreateForm({ details }: { details: SourceDetails }) {
               { value: 'backup', label: 'A backup' },
             ]}
           />
-          {method === 'files' && !canCopyFiles && (
+          {method === 'files' && isRunning && (
             <Alert color='yellow' icon={faTriangleExclamation} title='The original server is running'>
-              Copying a running world can corrupt the copy. Stop the server yourself first, or use one of its backups,
-              which does not interrupt anyone.
+              <Stack>
+                <div>
+                  Files that change while they are copied can be damaged in the copy, most likely worlds and databases.
+                  The original itself is only read. It is safer to stop it first or to use a backup. For a Minecraft
+                  server, running <Code>save-off</Code> and <Code>save-all flush</Code> in its console before, and{' '}
+                  <Code>save-on</Code> afterwards, avoids most of the risk.
+                </div>
+                <Checkbox
+                  label='Copy it anyway while it is running'
+                  checked={allowRunning}
+                  onChange={(event) => setAllowRunning(event.currentTarget.checked)}
+                />
+              </Stack>
             </Alert>
           )}
           {method === 'backup' && (
@@ -192,8 +211,9 @@ function CreateForm({ details }: { details: SourceDetails }) {
             ))}
           </Table>
           <Text size='sm' c='dimmed'>
-            The experiment starts with about {bytesToString(kept)} of files. Databases, schedules, mounts, and subusers
-            are never copied.
+            The experiment starts with about {bytesToString(kept)} of files.{' '}
+            {source.trash > 0 && `The trash of the original (${bytesToString(source.trash)}) is left out. `}
+            Databases, schedules, mounts, and subusers are never copied.
           </Text>
         </Stack>
       </TitleCard>
@@ -208,12 +228,13 @@ function CreateForm({ details }: { details: SourceDetails }) {
             data={nodes.map((node) => ({
               value: node.uuid,
               label: `${node.name}${node.uuid === source.node_uuid ? ' (runs the original)' : ''}`,
-              disabled: node.maintenance || node.free_allocations < source.allocations,
+              disabled: node.maintenance,
             }))}
           />
-          {!usableNodes.length && (
+          {isPortShort && (
             <Alert color='red' icon={faTriangleExclamation}>
-              No node has {source.allocations} free allocations on one IP address.
+              This node does not have {source.allocations} free allocation(s) on one IP address. Choose the allocations
+              below, or use another node.
             </Alert>
           )}
           {node && !node.disk && (
@@ -233,21 +254,9 @@ function CreateForm({ details }: { details: SourceDetails }) {
               so it can only be restored there.
             </Alert>
           )}
-          <Group grow align='start'>
-            <SizeInput label='Memory' withAsterisk mode='mb' min={1} value={memory} onChange={setMemory} />
-            <NumberInput
-              label='CPU'
-              withAsterisk
-              min={1}
-              suffix='%'
-              value={cpu}
-              onChange={(value) => setCpu(Number(value) || 0)}
-            />
-            <SizeInput label='Disk' withAsterisk mode='mb' min={1} value={disk} onChange={setDisk} />
-          </Group>
           {isDiskLimitShort && (
             <Alert color='red' icon={faTriangleExclamation}>
-              The copy needs about {bytesToString(required)}, which is more than this disk limit.
+              The copy needs about {bytesToString(required)}, which is more than the disk limit below.
             </Alert>
           )}
           {node?.disk && (
@@ -277,15 +286,10 @@ function CreateForm({ details }: { details: SourceDetails }) {
         </Stack>
       </TitleCard>
 
-      <TitleCard title='Details'>
+      <ServerOptions options={options} />
+
+      <TitleCard title='Experiment'>
         <Stack>
-          <TextInput
-            label='Name'
-            withAsterisk
-            maxLength={100}
-            value={name}
-            onChange={(event) => setName(event.currentTarget.value)}
-          />
           <TextArea
             label='Notes'
             description='What you want to find out, so that others know what this is for.'
@@ -327,10 +331,15 @@ export default function CreateExperiment() {
     interval: 10_000,
     retryOnError: 5,
   });
+  const { data: original } = useResource<Original>({
+    queryKey: [...experimentsKey, 'original', serverUuid],
+    queryFn: () => Promise.all([getServer(serverUuid!), getServerVariables(serverUuid!)]),
+    enabled: !!serverUuid,
+  });
   const source = resource.data?.source;
 
   return (
-    <AdminContentContainer title='Create experiment'>
+    <AdminContentContainer title='Create experiment' contentRight={<AdvancedModeToggle />}>
       <Stack>
         <TitleCard title='Original server'>
           <ServerSelect<AdminServer>
@@ -345,7 +354,13 @@ export default function CreateExperiment() {
         </TitleCard>
         {serverUuid && (
           <ResourceView resource={resource}>
-            {(details) => <CreateForm key={details.source.uuid} details={details} />}
+            {(details) =>
+              original?.[0].uuid === details.source.uuid ? (
+                <CreateForm key={details.source.uuid} details={details} original={original} />
+              ) : (
+                <Spinner.Centered />
+              )
+            }
           </ResourceView>
         )}
       </Stack>

@@ -6,6 +6,7 @@ use crate::{
         CopySource, Experiment, ExperimentStatus, Filter, NewExperiment, Plan, PlanLimits, now,
     },
     jobs, node,
+    options::ServerOptions,
     results::{self, Outcome, TestResult},
     review::{
         FindingLocation, FindingState, apply_fixes, merge_findings, scan_file, scan_variable,
@@ -39,7 +40,7 @@ use std::{collections::HashMap, time::Duration};
 use utoipa_axum::router::OpenApiRouter;
 use wings_api::{ServerPowerAction, ServerState};
 
-const MAX_NAME_CHARS: usize = 100;
+const MAX_NAME_CHARS: usize = 255;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_RESULTS: usize = 200;
 const MAX_NOTES_CHARS: usize = 10_000;
@@ -269,6 +270,7 @@ struct SourceEntry {
 
 struct SourceFiles {
     entries: Vec<SourceEntry>,
+    /// Without the trash and files the egg protects, which nodes count but never hand out.
     size: u64,
     /// Wings counts folders every few minutes. Until then, for example after a restart, sizes are
     /// far too low.
@@ -277,7 +279,8 @@ struct SourceFiles {
 
 async fn read_source_files(state: &State, source: &Server) -> Result<SourceFiles, ApiResponse> {
     let client = node::client(state, source).await?;
-    let entries = node::list_directory(&client, source.uuid, "/").await?;
+    let mut entries = node::list_directory(&client, source.uuid, "/").await?;
+    entries.retain(node::is_copyable);
     let sizes = client
         .get_servers_server_files_directory_sizes(
             source.uuid,
@@ -296,7 +299,7 @@ async fn read_source_files(state: &State, source: &Server) -> Result<SourceFiles
         .collect();
     let directories: Vec<String> = entries
         .iter()
-        .filter(|entry| entry.directory && !entry.r#virtual)
+        .filter(|entry| entry.directory)
         .map(|entry| entry.name.to_string())
         .collect();
     let worlds = jobs::find_worlds(&client, source.uuid, &directories).await?;
@@ -306,7 +309,6 @@ async fn read_source_files(state: &State, source: &Server) -> Result<SourceFiles
         is_measured: sizes.children.len() as u64 + sizes.other_count >= directories.len() as u64,
         entries: entries
             .into_iter()
-            .filter(|entry| !entry.r#virtual)
             .map(|entry| SourceEntry {
                 size: match entry.directory {
                     true => directory_sizes.get(entry.name.as_str()).copied(),
@@ -317,7 +319,7 @@ async fn read_source_files(state: &State, source: &Server) -> Result<SourceFiles
                 name: entry.name.into(),
             })
             .collect(),
-        size: sizes.size,
+        size: sizes.size.saturating_sub(sizes.inaccessible_size),
     })
 }
 
@@ -354,8 +356,11 @@ async fn inspect_source(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiRes
         .ok_or_else(|| ApiResponse::error("server not found").with_status(StatusCode::NOT_FOUND))?;
     let settings = load_settings(&state).await?;
     let problem = source_problem(&state, &source).await?;
-    let source_state =
-        node::server_state(&node::client(&state, &source).await?, source.uuid).await?;
+    let live = node::client(&state, &source)
+        .await?
+        .get_servers_server(source.uuid)
+        .await
+        .map_err(|error| node::node_error("report the state of the server", error))?;
     let files = read_source_files(&state, &source).await?;
 
     let (allocations, mounts, databases): (i64, i64, i64) = sqlx::query_as(
@@ -428,9 +433,9 @@ async fn inspect_source(state: GetState, Path(uuid): Path<uuid::Uuid>) -> ApiRes
             "uuid": source.uuid,
             "name": source.name,
             "node_uuid": source.node.uuid,
-            "state": source_state,
+            "state": live.state,
+            "trash": live.utilization.trash_bytes,
             "problem": problem,
-            "limits": { "memory": source.memory, "cpu": source.cpu, "disk": source.disk },
             "allocations": allocations,
             "mounts": mounts,
             "databases": databases,
@@ -457,7 +462,7 @@ struct CreateRequest {
     skip: Vec<String>,
     #[serde(default)]
     fresh_worlds: Vec<String>,
-    limits: PlanLimits,
+    server: ServerOptions,
     /// 0 keeps the experiment until it is deleted.
     expires_in_days: u32,
     /// Accepts too little reported space, for nodes that keep servers on another disk.
@@ -523,11 +528,6 @@ async fn create(
             "Only files and folders at the top level can be selected.",
         ));
     }
-    if data.limits.memory <= 0 || data.limits.cpu <= 0 || data.limits.disk <= 0 {
-        return Err(invalid(
-            "Memory, CPU, and disk need a limit, so that the experiment cannot slow down other servers.",
-        ));
-    }
 
     let source = Server::by_uuid_optional(&state.database, data.source_server)
         .await?
@@ -543,14 +543,16 @@ async fn create(
     }
 
     match &data.source {
-        CopySource::Files => {
+        CopySource::Files { allow_running } => {
             let client = node::client(&state, &source).await?;
-            if !matches!(
-                node::server_state(&client, source.uuid).await?,
-                ServerState::Offline
-            ) {
+            if !allow_running
+                && !matches!(
+                    node::server_state(&client, source.uuid).await?,
+                    ServerState::Offline
+                )
+            {
                 return Err(refuse(
-                    "Stop the original server first, or use one of its backups. Copying a running world can corrupt the copy.",
+                    "Stop the original server first, use one of its backups, or allow copying while it runs.",
                 ));
             }
         }
@@ -567,6 +569,10 @@ async fn create(
         }
     }
 
+    if let Err(problem) = data.server.check(&state, &source, &node, name).await {
+        return Err(problem.into());
+    }
+
     let files = read_source_files(&state, &source).await?;
     if !files.is_measured && !data.ignore_disk_space {
         return Err(refuse(
@@ -574,7 +580,7 @@ async fn create(
         ));
     }
     let left_out: u64 = match &data.source {
-        CopySource::Files => files
+        CopySource::Files { .. } => files
             .entries
             .iter()
             .filter(|entry| {
@@ -586,7 +592,8 @@ async fn create(
         CopySource::Backup { .. } => 0,
     };
     let required = files.size.saturating_sub(left_out);
-    if (data.limits.disk as u64).saturating_mul(MIB) < required {
+    let disk_limit = u64::try_from(data.server.limits.disk).unwrap_or_default();
+    if disk_limit > 0 && disk_limit.saturating_mul(MIB) < required {
         return Err(refuse(format!(
             "The copy needs about {} MiB, which is more than its disk limit.",
             required.div_ceil(MIB)
@@ -614,7 +621,13 @@ async fn create(
         source: data.source,
         skip: data.skip,
         fresh_worlds: data.fresh_worlds,
-        limits: data.limits,
+        limits: PlanLimits {
+            memory: data.server.limits.memory,
+            cpu: data.server.limits.cpu,
+            disk: data.server.limits.disk,
+        },
+        run_installer: !data.server.skip_installer,
+        start_when_unlocked: data.server.start_on_completion,
     };
     let experiment = Experiment::create(
         &state.database,
@@ -645,13 +658,15 @@ async fn create(
                 "name": experiment.name,
                 "source_server_uuid": source.uuid,
                 "node_uuid": node.uuid,
+                "owner_uuid": data.server.owner_uuid,
+                "egg_uuid": data.server.egg_uuid,
                 "plan": plan,
             }),
         )
         .await;
 
     let uuid = experiment.uuid;
-    jobs::start_creation(state.0.clone(), experiment);
+    jobs::start_creation(state.0.clone(), experiment, data.server);
 
     respond(&state, uuid).await
 }
@@ -1063,6 +1078,19 @@ async fn approve(
             json!({ "uuid": uuid, "open_findings": open }),
         )
         .await;
+
+    if experiment.plan.start_when_unlocked
+        && let Err(error) = async {
+            let client = node::client(&state, &server).await?;
+            node::send_power(&client, server.uuid, ServerPowerAction::Start).await
+        }
+        .await
+    {
+        return Err(refuse(format!(
+            "The experiment is unlocked, but could not be started. {}",
+            jobs::describe(&error)
+        )));
+    }
 
     respond(&state, uuid).await
 }

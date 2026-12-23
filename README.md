@@ -4,9 +4,10 @@ This extension lets superusers create isolated copies of existing servers, so th
 
 ## What it does
 
-- Copies a stopped server, or restores one of its backups, onto any node. A running server cannot be copied directly, because copying a world while it is being written can corrupt the copy. The extension never stops the original for you.
+- Copies a server, or restores one of its backups, onto any node. The original should be stopped, but you can choose to copy it while it runs. The extension never stops it for you.
+- Offers the options of the panel's own form for new servers, filled in from the original: owner, egg, image, startup command, variables, limits, allocations, and more.
 - Lets you choose what to copy. A world can be copied, left out, or reduced to its seed and settings so that it generates new chunks.
-- Checks disk space, free ports, and the state of the original before anything is copied, and stops if the original is started during the copy.
+- Checks disk space, free ports, and the state of the original before anything is copied, and stops if the original is started during the copy, unless you allowed copying it while it runs.
 - Checks the copied configs for things that could still reach production: Discord webhooks and bot tokens, external databases, proxy secrets, passwords, remote addresses, and ports of the original. The experiment stays suspended until a superuser has reviewed the list.
 - Compares the experiment with the moment it was copied and with the original as it is now: configs, scripts, mods, plugins, datapacks, and startup settings. Text files are shown side by side, with secrets replaced by numbers.
 - Reverts single items or all of them. Values that the review replaced stay replaced, so a revert never brings back a tie to production.
@@ -17,7 +18,24 @@ This extension lets superusers create isolated copies of existing servers, so th
 - Stops experiments when they expire. They are only deleted once a superuser confirms it.
 - Keeps notes and a history of previous experiments, including their results and the list of what was changed.
 
-It works with any egg, because an experiment uses the egg, image, and startup command of the original.
+It works with any egg, because an experiment uses the egg, image, and startup command of the original unless you choose others.
+
+## Creating an experiment
+
+- **Settings.** Labels, pinned CPUs, bandwidth limits, and hugepages and KVM passthrough are not taken over from the original, but can be set. Settings that differ from the original are listed as changes of the experiment.
+- **Install script.** The egg's install script is skipped, because the files are copied. If you turn it on, it runs on top of the copied files, for example to install another version or loader. Wings only notices a failure that the script reports itself, so check the install log.
+- **Running original.** Files that change while they are copied can be damaged in the copy, most likely worlds and databases. The original is only read. Use a backup, or run `save-off` and `save-all flush` in the Minecraft console before copying and `save-on` afterwards.
+- **Trash.** Deleted files in the original's trash are never copied, and are not counted in the size.
+
+### How files are copied
+
+Wings, the daemon on each node, copies the files. The panel only starts the copy, and no file passes through it. `cp`, `scp`, and `rsync` are not used.
+
+- **Same node.** Wings copies file by file with `copy_file_range`, four files at a time by default. On filesystems that can share blocks, such as Btrfs or XFS, this can be nearly instant and take little extra space. The files stay independent: changing one never changes the other.
+- **Another node.** The original's node streams a compressed archive (`tar.gz`) over HTTP or HTTPS directly to the other node, which checks it with a SHA-256 checksum. The nodes have to be able to reach each other.
+- **Backup.** Wings restores the backup with the method it was made with.
+
+Every copy transfers all chosen files. It does not send only differences, and an interrupted copy starts over.
 
 ## Isolation and its limits
 

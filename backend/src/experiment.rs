@@ -29,8 +29,11 @@ pub enum ExperimentStatus {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CopySource {
-    /// Copies the files of the stopped original.
-    Files,
+    /// Copies the files of the original, which has to be stopped unless the user accepts the risk.
+    Files {
+        #[serde(default)]
+        allow_running: bool,
+    },
     /// Restores one of the original's finished backups, which leaves the original running.
     Backup { uuid: uuid::Uuid },
 }
@@ -51,6 +54,11 @@ pub struct Plan {
     /// Top-level worlds that keep their seed and datapacks but generate new chunks.
     pub fresh_worlds: Vec<String>,
     pub limits: PlanLimits,
+    /// Runs the egg's install script on top of the copied files.
+    #[serde(default)]
+    pub run_installer: bool,
+    #[serde(default)]
+    pub start_when_unlocked: bool,
 }
 
 #[derive(Clone, sqlx::FromRow)]

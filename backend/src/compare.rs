@@ -35,7 +35,17 @@ pub struct FileRecord {
 #[derive(Default, Deserialize, Serialize)]
 pub struct Contents {
     pub texts: BTreeMap<String, String>,
+    /// The settings the experiment was created with, which a revert goes back to.
     settings: BTreeMap<String, String>,
+    /// What the original had at that time. Older experiments always got the same settings.
+    #[serde(default)]
+    original_settings: Option<BTreeMap<String, String>>,
+}
+
+impl Contents {
+    fn original_settings(&self) -> &BTreeMap<String, String> {
+        self.original_settings.as_ref().unwrap_or(&self.settings)
+    }
 }
 
 pub struct Baseline {
@@ -229,6 +239,7 @@ async fn settings(
 pub async fn capture(
     state: &shared::State,
     experiment: &Experiment,
+    source: &Server,
     server: &Server,
 ) -> Result<Vec<String>, anyhow::Error> {
     let client = node::client(state, server).await?;
@@ -250,6 +261,7 @@ pub async fn capture(
     let contents = Contents {
         texts: texts.into_iter().collect(),
         settings: settings(state, server).await?,
+        original_settings: Some(settings(state, source).await?),
     };
     let encrypted = state
         .database
@@ -321,8 +333,13 @@ pub fn restored_text(experiment: &Experiment, baseline: &Baseline, path: &str) -
     ))
 }
 
-fn restored_setting(experiment: &Experiment, baseline: &Baseline, name: &str) -> Option<String> {
-    let copied = baseline.contents.settings.get(name)?;
+/// One of the baseline's settings with the review's changes.
+fn reviewed_setting(
+    experiment: &Experiment,
+    settings: &BTreeMap<String, String>,
+    name: &str,
+) -> Option<String> {
+    let copied = settings.get(name)?;
 
     Some(match name {
         IMAGE | STARTUP => copied.clone(),
@@ -524,17 +541,21 @@ pub async fn compare(
 
     let current_settings = settings(state, server).await?;
     let original_settings = original.as_ref().map(|original| &original.settings);
-    let names: BTreeSet<&String> = baseline
-        .contents
-        .settings
+    let copied_settings = baseline.contents.original_settings();
+    let names: BTreeSet<&String> = copied_settings
         .keys()
         .chain(current_settings.keys())
         .collect();
     for name in names {
         let now = current_settings.get(name);
-        let copied = baseline.contents.settings.get(name);
-        let restored = restored_setting(experiment, &baseline, name);
-        let experiment_change = change(restored.as_ref(), now, |a, b| a == b);
+        let copied = copied_settings.get(name);
+        let restored = reviewed_setting(experiment, &baseline.contents.settings, name);
+        // Settings can already differ from the original since the experiment was created.
+        let experiment_change = change(
+            reviewed_setting(experiment, copied_settings, name).as_ref(),
+            now,
+            |a, b| a == b,
+        );
         let original_change = original_settings
             .and_then(|settings| change(copied, settings.get(name), |a, b| a == b));
         if experiment_change.is_none() && original_change.is_none() {
@@ -551,7 +572,10 @@ pub async fn compare(
             size: None,
             is_text: true,
             // A different egg has different variables, which a revert cannot bring back.
-            can_revert: experiment_change == Some(Change::Changed),
+            can_revert: experiment_change.is_some()
+                && now.is_some()
+                && restored.is_some()
+                && restored.as_ref() != now,
         });
     }
     rows.sort_by(|a, b| (a.location, &a.path).cmp(&(b.location, &b.path)));
@@ -606,7 +630,11 @@ async fn versions_with(
     if item.location == Location::Setting {
         let before = match &original {
             Some(original) => settings(state, original).await?.remove(&item.path),
-            None => restored_setting(experiment, baseline, &item.path),
+            None => reviewed_setting(
+                experiment,
+                baseline.contents.original_settings(),
+                &item.path,
+            ),
         };
         let after = settings(state, server).await?.remove(&item.path);
         // The name decides whether the value is a secret.
@@ -800,7 +828,7 @@ async fn revert_setting(
     baseline: &Baseline,
     name: &str,
 ) -> Result<(), anyhow::Error> {
-    let value = restored_setting(experiment, baseline, name)
+    let value = reviewed_setting(experiment, &baseline.contents.settings, name)
         .ok_or_else(|| anyhow::anyhow!("the copy had no setting {name}"))?;
 
     if name == IMAGE || name == STARTUP {

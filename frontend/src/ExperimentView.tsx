@@ -54,6 +54,7 @@ import Tests from './Tests.tsx';
 const stages = {
   preparing: 'Creating the server',
   copying: 'Copying files',
+  installing: 'Running the install script',
   restoring: 'Restoring the backup',
   reviewing: 'Checking the configs',
 };
@@ -249,11 +250,18 @@ function Overview({ experiment }: { experiment: ExperimentDetails }) {
                 `${experiment.source.name} (deleted)`
               )}
             </Row>
-            <Row label='Copied from'>{plan.source.type === 'backup' ? 'A backup' : 'Its files'}</Row>
+            <Row label='Copied from'>
+              {plan.source.type === 'backup'
+                ? 'A backup'
+                : plan.source.allow_running
+                  ? 'Its files, while it was running'
+                  : 'Its files'}
+            </Row>
             <Row label='Node'>{experiment.node.name}</Row>
             <Row label='Limits'>
-              {bytesToString(mbToBytes(plan.limits.memory))} memory, {plan.limits.cpu}% CPU,{' '}
-              {bytesToString(mbToBytes(plan.limits.disk))} disk
+              {plan.limits.memory ? bytesToString(mbToBytes(plan.limits.memory)) : 'Unlimited'} memory,{' '}
+              {plan.limits.cpu ? `${plan.limits.cpu}%` : 'unlimited'} CPU,{' '}
+              {plan.limits.disk ? bytesToString(mbToBytes(plan.limits.disk)) : 'unlimited'} disk
             </Row>
             {experiment.ports.length > 0 && (
               <Row label='Ports'>{experiment.ports.map((port) => `${port.from} → ${port.to}`).join(', ')}</Row>

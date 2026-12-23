@@ -2,15 +2,16 @@ run: true
 version: '1.0-alpha.4'
 description: |
   **New**
-  - Apply config changes of a successful experiment to the original server, line by line
-  - Preview exactly what will change, and confirm it with the server's name
-  - The original keeps its own secrets, ports, and later changes
-  - Affected files are backed up first, put back if anything fails, and can be undone at any time
+  - Choose every option of a new server when creating an experiment, such as owner, egg, image, variables, limits, and allocations
+  - Copy the original while it is running, if you accept that changing files can be damaged in the copy
+  - Run the egg's install script on top of the copied files
+  - Start an experiment as soon as it is unlocked
 
-  **Fixed**
-  - Empty lists now say that there is nothing to show
+  **Changed**
+  - The original's trash is left out explicitly, and no longer counted in the size of the copy
+  - Settings that were changed when creating an experiment are listed as its changes
 
   **Good to know**
-  - Stop the original before you apply or undo changes
-  - Only configs are applied. Update mods, scripts, and startup settings by hand
-  - Worlds are never changed, and neither are configs inside them
+  - Stopping the original or using a backup is still the safest way to copy it
+  - Applying changes still needs the original to be stopped, because servers rewrite their configs when they stop
+  - The README now explains how files are copied

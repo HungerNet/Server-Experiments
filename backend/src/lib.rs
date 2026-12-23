@@ -15,6 +15,7 @@ mod experiment;
 mod jobs;
 mod merge;
 mod node;
+mod options;
 mod results;
 mod review;
 mod routes;

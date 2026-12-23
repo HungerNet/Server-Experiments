@@ -215,7 +215,7 @@ export interface Experiment {
   name: string;
   notes: string;
   status: ExperimentStatus;
-  stage: 'preparing' | 'copying' | 'restoring' | 'reviewing' | null;
+  stage: 'preparing' | 'copying' | 'restoring' | 'installing' | 'reviewing' | null;
   error: string | null;
   server: { uuid: string; uuid_short: string; state: ServerState | null; suspended: boolean } | null;
   source: { uuid: string | null; name: string };
@@ -232,7 +232,7 @@ export interface Experiment {
   ended: string | null;
 }
 
-export type CopySource = { type: 'files' } | { type: 'backup'; uuid: string };
+export type CopySource = { type: 'files'; allow_running?: boolean } | { type: 'backup'; uuid: string };
 
 export interface Limits {
   memory: number;
@@ -278,7 +278,7 @@ export interface SourceDetails {
     node_uuid: string;
     state: ServerState;
     problem: string | null;
-    limits: Limits;
+    trash: number;
     allocations: number;
     mounts: number;
     databases: number;
@@ -299,7 +299,8 @@ export interface CreateExperiment {
   source: CopySource;
   skip: string[];
   fresh_worlds: string[];
-  limits: Limits;
+  /** The same fields the panel takes for a new server. */
+  server: Record<string, unknown>;
   expires_in_days: number;
   ignore_disk_space: boolean;
 }

@@ -6,20 +6,19 @@ use crate::{
     compare,
     experiment::{CopySource, Experiment, ExperimentStatus, Plan, now},
     node,
+    options::ServerOptions,
     review::{Finding, PortMapping, scan_file, scan_variable},
     runs,
 };
 use futures_util::FutureExt;
-use serde_json::json;
 use shared::{
     models::{
-        ByUuid, CreatableModel, DeletableModel, UpdatableModel,
-        node_allocation::NodeAllocation,
+        ByUuid, DeletableModel, UpdatableModel,
+        node::Node,
         server::{
-            AdminApiServerLimits, CreateServerOptions, DeleteServerOptions, Server,
-            ServerAutoStartBehavior, ServerStatus, UpdateServerOptions,
+            DeleteServerOptions, Server, ServerAutoStartBehavior, ServerInstallOptions,
+            ServerStatus, UpdateServerOptions,
         },
-        server_allocation::ServerAllocation,
         server_backup::{ServerBackup, ServerBackupRestoreOptions},
         server_variable::ServerVariable,
     },
@@ -41,6 +40,7 @@ enum Stage {
     Preparing,
     Copying(uuid::Uuid),
     Restoring,
+    Installing,
     Reviewing,
 }
 
@@ -50,13 +50,14 @@ impl Stage {
             Self::Preparing => "preparing",
             Self::Copying(_) => "copying",
             Self::Restoring => "restoring",
+            Self::Installing => "installing",
             Self::Reviewing => "reviewing",
         }
     }
 
     /// Stopping half-way through the others could leave a server that nothing keeps track of.
     fn can_stop(self) -> bool {
-        matches!(self, Self::Copying(_) | Self::Reviewing)
+        matches!(self, Self::Copying(_) | Self::Installing | Self::Reviewing)
     }
 }
 
@@ -77,9 +78,9 @@ pub fn describe(error: &anyhow::Error) -> String {
     )
 }
 
-pub fn start_creation(state: shared::State, experiment: Experiment) {
+pub fn start_creation(state: shared::State, experiment: Experiment, options: ServerOptions) {
     tokio::spawn(async move {
-        let result = AssertUnwindSafe(create(&state, &experiment))
+        let result = AssertUnwindSafe(create(&state, &experiment, &options))
             .catch_unwind()
             .await
             .unwrap_or_else(|_| Err(anyhow::anyhow!("the creation job panicked")));
@@ -111,7 +112,11 @@ async fn give_up(state: &shared::State, experiment: &Experiment, message: &str) 
     }
 }
 
-async fn create(state: &shared::State, experiment: &Experiment) -> Result<(), anyhow::Error> {
+async fn create(
+    state: &shared::State,
+    experiment: &Experiment,
+    options: &ServerOptions,
+) -> Result<(), anyhow::Error> {
     let source_uuid = experiment
         .source_server_uuid
         .ok_or_else(|| error("The original server no longer exists."))?;
@@ -119,7 +124,7 @@ async fn create(state: &shared::State, experiment: &Experiment) -> Result<(), an
     let stage = Mutex::new(Stage::Preparing);
 
     let interrupt = tokio::select! {
-        result = build(state, experiment, &source, &stage) => return result,
+        result = build(state, experiment, options, &source, &stage) => return result,
         interrupt = watch(state, experiment, &source, &stage) => interrupt,
     };
 
@@ -157,7 +162,8 @@ async fn create(state: &shared::State, experiment: &Experiment) -> Result<(), an
 fn source_started() -> anyhow::Error {
     error(
         "The original server was started while its files were being copied, so the copy may be \
-        inconsistent. Delete this experiment and create it again, or use a backup as the source.",
+        inconsistent. Delete this experiment and create it again, use a backup as the source, or \
+        allow copying while the original runs.",
     )
 }
 
@@ -168,13 +174,21 @@ async fn watch(
     source: &Server,
     stage: &Mutex<Stage>,
 ) -> Interrupt {
+    let must_be_offline = matches!(
+        experiment.plan.source,
+        CopySource::Files {
+            allow_running: false
+        }
+    );
+
     loop {
         tokio::time::sleep(TICK).await;
         let current = *stage.lock().unwrap_or_else(|error| error.into_inner());
         let mut progress = None;
 
         if let Stage::Copying(server_uuid) = current {
-            if let Ok(client) = node::client(state, source).await
+            if must_be_offline
+                && let Ok(client) = node::client(state, source).await
                 && let Ok(source_state) = node::server_state(&client, source.uuid).await
                 && !matches!(source_state, ServerState::Offline)
             {
@@ -204,6 +218,7 @@ async fn watch(
 async fn build(
     state: &shared::State,
     experiment: &Experiment,
+    options: &ServerOptions,
     source: &Server,
     stage: &Mutex<Stage>,
 ) -> Result<(), anyhow::Error> {
@@ -218,7 +233,10 @@ async fn build(
         ));
     }
 
-    let (server, ports) = create_server(state, experiment, source).await?;
+    let node = Node::by_uuid(&state.database, plan.node_uuid).await?;
+    let (server, ports) = options
+        .create_server(state, source, &node, &experiment.name, experiment.uuid)
+        .await?;
     experiment
         .set_server(&state.database, server.uuid, &ports)
         .await?;
@@ -234,10 +252,10 @@ async fn build(
         .await?;
 
     match &plan.source {
-        CopySource::Files => {
+        CopySource::Files { allow_running } => {
             node::set_suspended(state, server.uuid, true).await?;
             set_stage(Stage::Copying(server.uuid));
-            copy_from_files(state, source, &server, plan, &mut warnings).await?;
+            copy_from_files(state, source, &server, plan, *allow_running, &mut warnings).await?;
         }
         CopySource::Backup { uuid } => {
             // Wings refuses to restore onto a suspended server, so it is locked right afterwards.
@@ -254,10 +272,23 @@ async fn build(
 
     set_stage(Stage::Reviewing);
     warnings.extend(source_warnings(state, source).await?);
-    let findings = scan(state, &server, &ports, &mut warnings).await?;
     // The server was updated above, so its settings are read again.
     let server = Server::by_uuid(&state.database, server.uuid).await?;
-    warnings.extend(compare::capture(state, experiment, &server).await?);
+    warnings.extend(compare::capture(state, experiment, source, &server).await?);
+    if plan.run_installer {
+        // Whatever the script changes counts as a change of the experiment.
+        set_stage(Stage::Installing);
+        install(state, &server).await?;
+        // Nodes ignore the exit code, only scripts that report a failure themselves are noticed.
+        warnings.push(
+            "The egg's install script ran on top of the copied files. Nodes do not notice every \
+            script that fails, so check the install log if something is missing. It is on the \
+            Logs page of the server settings."
+                .into(),
+        );
+        set_stage(Stage::Reviewing);
+    }
+    let findings = scan(state, &server, &ports, &mut warnings).await?;
 
     if !experiment
         .finish_creation(&state.database, &findings, &warnings)
@@ -278,143 +309,6 @@ async fn build(
     Ok(())
 }
 
-async fn create_server(
-    state: &shared::State,
-    experiment: &Experiment,
-    source: &Server,
-) -> Result<(Server, Vec<PortMapping>), anyhow::Error> {
-    let plan = &experiment.plan.0;
-    let node = shared::models::node::Node::by_uuid(&state.database, plan.node_uuid).await?;
-    let owner_uuid: Option<uuid::Uuid> =
-        sqlx::query_scalar("SELECT created_by FROM server_experiments WHERE uuid = $1")
-            .bind(experiment.uuid)
-            .fetch_one(state.database.write())
-            .await?;
-    let owner_uuid =
-        owner_uuid.ok_or_else(|| error("The user who created this no longer exists."))?;
-
-    let primary_uuid = source.allocation.as_ref().map(|allocation| allocation.uuid);
-    let mut source_ports: Vec<(bool, u16)> =
-        ServerAllocation::all_by_server_uuid(&state.database, source.uuid)
-            .await?
-            .into_iter()
-            .map(|allocation| {
-                (
-                    Some(allocation.uuid) != primary_uuid,
-                    allocation.allocation.port as u16,
-                )
-            })
-            .collect();
-    source_ports.sort_unstable();
-
-    let variables =
-        ServerVariable::all_by_server_uuid_egg_uuid(&state.database, source.uuid, source.egg.uuid)
-            .await?
-            .into_iter()
-            .map(|variable| (variable.variable.uuid, variable.value.into()))
-            .collect::<std::collections::HashMap<_, _>>();
-
-    for attempt in 1.. {
-        let allocation_uuids = if source_ports.is_empty() {
-            Vec::new()
-        } else {
-            let used = NodeAllocation::used_by_node_any_ip(state, &node).await?;
-            NodeAllocation::get_random(
-                &state.database,
-                node.uuid,
-                1,
-                u16::MAX,
-                source_ports.len() as i64,
-                &used,
-                None,
-            )
-            .await
-            .map_err(|_| {
-                error(format!(
-                    "{} does not have {} unused allocations on one IP address.",
-                    node.name,
-                    source_ports.len()
-                ))
-            })?
-        };
-
-        let mut ports = Vec::with_capacity(allocation_uuids.len());
-        for (uuid, (_, from)) in allocation_uuids.iter().zip(&source_ports) {
-            let to: i32 = sqlx::query_scalar("SELECT port FROM node_allocations WHERE uuid = $1")
-                .bind(uuid)
-                .fetch_one(state.database.read())
-                .await?;
-            ports.push(PortMapping {
-                from: *from,
-                to: to as u16,
-            });
-        }
-
-        let options = CreateServerOptions {
-            node_uuid: node.uuid,
-            owner_uuid,
-            egg_uuid: source.egg.uuid,
-            backup_configuration_uuid: None,
-            allocation_uuid: allocation_uuids.first().copied(),
-            allocation_uuids: allocation_uuids.iter().skip(1).copied().collect(),
-            start_on_completion: false,
-            skip_installer: true,
-            external_id: None,
-            name: experiment.name.as_str().into(),
-            description: Some(format!("Experiment copied from {}", source.name).into()),
-            limits: AdminApiServerLimits {
-                cpu: plan.limits.cpu,
-                memory: plan.limits.memory,
-                memory_overhead: source.memory_overhead,
-                swap: source.swap,
-                disk: plan.limits.disk,
-                io_weight: source.io_weight,
-                bandwidth: None,
-            },
-            pinned_cpus: Vec::new(),
-            startup: source.startup.clone(),
-            image: source.image.clone(),
-            labels: [(LABEL.into(), experiment.uuid.to_string().into())]
-                .into_iter()
-                .collect(),
-            timezone: source
-                .timezone
-                .as_ref()
-                .and_then(|timezone| timezone.parse().ok()),
-            trash: None,
-            hugepages_passthrough_enabled: false,
-            kvm_passthrough_enabled: false,
-            // Databases and schedules are left out on purpose, both can reach production.
-            feature_limits: serde_json::from_value(json!({
-                "allocations": source_ports.len(),
-                "databases": 0,
-                "backups": 2,
-                "schedules": 0,
-            }))?,
-            variables: variables.clone(),
-        };
-
-        match Server::create(state, options).await {
-            Ok(server) => return Ok((server, ports)),
-            // Another server took one of the allocations in the meantime.
-            Err(error) if error.is_unique_violation() && attempt < 3 => {}
-            Err(create_error) => {
-                let create_error = anyhow::Error::from(create_error);
-                if extract_readable_message(&create_error).is_some() {
-                    return Err(create_error);
-                }
-                tracing::error!("failed to create an experiment's server: {create_error:?}");
-                return Err(error(format!(
-                    "The experiment's server could not be created on {}. The panel's log has the details.",
-                    node.name
-                )));
-            }
-        }
-    }
-
-    unreachable!("the last attempt always returns")
-}
-
 /// Paths that keep a world's seed and datapacks without any of its chunks.
 fn fresh_world_paths(world: &str) -> [String; 3] {
     [
@@ -429,13 +323,15 @@ async fn copy_from_files(
     source: &Server,
     destination: &Server,
     plan: &Plan,
+    allow_running: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(), anyhow::Error> {
     let client = node::client(state, source).await?;
-    if !matches!(
+    let was_offline = matches!(
         node::server_state(&client, source.uuid).await?,
         ServerState::Offline
-    ) {
+    );
+    if !was_offline && !allow_running {
         return Err(error(
             "The original server has to be stopped before its files are copied.",
         ));
@@ -444,8 +340,7 @@ async fn copy_from_files(
     let mut files: Vec<String> = node::list_directory(&client, source.uuid, "/")
         .await?
         .into_iter()
-        // Mounts are shared with other servers, so they never become part of a copy.
-        .filter(|entry| !entry.r#virtual)
+        .filter(node::is_copyable)
         .map(|entry| entry.name.to_string())
         .filter(|name| !plan.skip.contains(name) && !plan.fresh_worlds.contains(name))
         .collect();
@@ -471,11 +366,19 @@ async fn copy_from_files(
         node::copy_files(state, source, destination, &directory, names).await?;
     }
 
-    if !matches!(
+    let is_offline = matches!(
         node::server_state(&client, source.uuid).await?,
         ServerState::Offline
-    ) {
+    );
+    if !is_offline && !allow_running {
         return Err(source_started());
+    }
+    if !was_offline || !is_offline {
+        warnings.push(
+            "The original was running while its files were copied. Its last changes can be \
+            missing, and files it was writing to can be damaged, most likely worlds and databases."
+                .into(),
+        );
     }
 
     let destination_client = node::client(state, destination).await?;
@@ -536,6 +439,34 @@ async fn restore_backup(
             Some(_) => {
                 return Err(error(
                     "The backup could not be restored. The node's log has the details.",
+                ));
+            }
+        }
+    }
+}
+
+/// Runs the egg's install script on top of the copied files.
+async fn install(state: &shared::State, server: &Server) -> Result<(), anyhow::Error> {
+    // Wings refuses to install a locked server, but an installation survives being locked. So the
+    // server is never open to anyone once the script is done.
+    node::set_suspended(state, server.uuid, false).await?;
+    let started = Server::by_uuid(&state.database, server.uuid)
+        .await?
+        .install_with_options(state, ServerInstallOptions::default())
+        .await;
+    node::set_suspended(state, server.uuid, true).await?;
+    started?;
+
+    loop {
+        tokio::time::sleep(TICK).await;
+
+        match Server::by_uuid(&state.database, server.uuid).await?.status {
+            None => return Ok(()),
+            Some(ServerStatus::Installing) => {}
+            Some(_) => {
+                return Err(error(
+                    "The egg's install script failed. The install log of the experiment's server \
+                    has the details.",
                 ));
             }
         }

@@ -17,6 +17,8 @@ use wings_api::{
 /// Largest config file that is read, larger ones are data rather than settings.
 pub const MAX_TEXT_BYTES: u64 = 512 * 1024;
 const MAX_CONFIG_FILES: u64 = 4000;
+/// Where Wings moves deleted files.
+const TRASH: &str = ".trash";
 const PAGE_SIZE: u64 = 500;
 
 /// Files that can hold credentials, addresses, or ports.
@@ -190,6 +192,13 @@ pub async fn server_states(
         }
         Err(_) => HashMap::new(),
     }
+}
+
+/// Whether a top-level entry can be part of a copy.
+pub fn is_copyable(entry: &DirectoryEntry) -> bool {
+    // Mounts are shared with other servers. Nodes keep the trash to themselves, but a copy should
+    // not depend on that.
+    !entry.r#virtual && entry.name != TRASH
 }
 
 pub async fn list_directory(
